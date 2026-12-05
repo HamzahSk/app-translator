@@ -1,124 +1,279 @@
-name: Codex DB Fixer
+name: Codex Bot Developer
 
 on:
   workflow_dispatch:
+
+  # Aktifkan jika ingin otomatis berjalan saat prompt.md berubah.
   push:
     branches:
       - main
     paths:
       - "prompt.md"
 
+concurrency:
+  group: codex-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
+
+env:
+  CODEX_CLI_VERSION: "0.166.0"
+  CODEX_MAX_ATTEMPTS: "5"
+  CODEX_ATTEMPT_TIMEOUT_MINUTES: "45"
+  CODEX_RETRY_BASE_SECONDS: "15"
+  CODEX_RETRY_MAX_SECONDS: "120"
 
 jobs:
   codex-run:
     runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    env:
+      XINGCHIAPI_API_KEY: ${{ secrets.XINGCHIAPI_API_KEY }}
+      CODEX_BASE_SHA: ${{ github.sha }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Initialize runner temp paths
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          echo "CODEX_HOME=$RUNNER_TEMP/codex-home" >> "$GITHUB_ENV"
+          echo "CODEX_RECOVERY_DIR=$RUNNER_TEMP/codex-recovery" >> "$GITHUB_ENV"
 
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore Codex session cache
+        uses: actions/cache/restore@v4
         with:
-          java-version-file: .github/.java-version
+          path: ${{ env.CODEX_HOME }}
+          key: codex-session-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            codex-session-${{ github.run_id }}-
+
+      - name: Restore worktree checkpoint
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          checkpoint_dir="$CODEX_HOME/recovery-checkpoint"
+
+          if [[ -s "$checkpoint_dir/base-sha.txt" ]]; then
+            checkpoint_base="$(<"$checkpoint_dir/base-sha.txt")"
+            if [[ "$checkpoint_base" != "$GITHUB_SHA" ]]; then
+              echo "::error::Recovery checkpoint belongs to $checkpoint_base, not $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+
+          if [[ -s "$checkpoint_dir/worktree.patch" ]]; then
+            git apply --check --binary "$checkpoint_dir/worktree.patch"
+            git apply --binary "$checkpoint_dir/worktree.patch"
+            echo "Restored tracked-file progress."
+          fi
+
+          if [[ -s "$checkpoint_dir/untracked-files.tar.gz" ]]; then
+            tar -xzf "$checkpoint_dir/untracked-files.tar.gz"
+            echo "Restored untracked-file progress."
+          fi
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
           distribution: temurin
+          java-version: 21
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK packages
+        shell: bash
+        env:
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          set -Eeuo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
 
-      - uses: actions/setup-node@v4
+          yes | sdkmanager --licenses >/dev/null || true
+
+          compile_sdk="$(python3 -c 'import tomllib; print(tomllib.load(open("gradle/libs.versions.toml", "rb"))["versions"]["compileSdk"])')"
+          sdkmanager --list | awk '{print $1}' > "$RUNNER_TEMP/android-sdk-packages.txt"
+          platform="platforms;android-${compile_sdk}"
+          if ! grep -Fxq "$platform" "$RUNNER_TEMP/android-sdk-packages.txt"; then
+            platform="${platform}.0"
+          fi
+
+          sdkmanager "platform-tools" "$platform" "build-tools;36.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-disabled: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 22
 
+      - name: Install oil-ui skill for Codex
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          npx --yes skills add oil-oil/oil-ui --agent codex --yes
+
       - name: Install Codex CLI
-        run: npm install -g @openai/codex
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for attempt in 1 2 3; do
+            if timeout 5m npm install --global "@openai/codex@$CODEX_CLI_VERSION"; then
+              exit 0
+            fi
+            if (( attempt < 3 )); then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "::error::Unable to install Codex CLI"
+          exit 1
 
       - name: Configure Codex
-        # Membangun file config.toml secara dinamis menggunakan GitHub Secrets
-        env:
-          APIKEY_AGENTROUTER: ${{ secrets.APIKEY_AGENTROUTER }}
+        shell: bash
         run: |
-          mkdir -p ~/.codex
-          cat << EOF > ~/.codex/config.toml
-          model = "gpt-5.6-sol"
+          set -Eeuo pipefail
+
+          if [[ -z "${XINGCHIAPI_API_KEY:-}" ]]; then
+            echo "::error::XINGCHIAPI_API_KEY secret is required"
+            exit 1
+          fi
+
+          mkdir -p "$CODEX_HOME"
+
+          cat > "$CODEX_HOME/config.toml" <<'EOF'
+          model = "gpt-6.1-sol"
+          model_reasoning_effort = "medium"
           model_provider = "agentrouter"
 
           [model_providers.agentrouter]
           name = "AgentRouter"
-          base_url = "https://rocckyai.rockyyrec.workers.dev/v1"
+          base_url = "https://api.xingchiapi.com/v1"
           wire_api = "responses"
-          experimental_bearer_token = "${APIKEY_AGENTROUTER}"
+          env_key = "XINGCHIAPI_API_KEY"
+          request_max_retries = 6
+          stream_max_retries = 10
+          stream_idle_timeout_ms = 300000
           EOF
 
-      - name: Check Codex Version
-        run: codex --version
-
-      - name: Run Codex
+      - name: Check Codex recovery support
+        shell: bash
         run: |
-          if [ ! -f prompt.md ]; then
-            echo "Error: prompt.md tidak ditemukan!"
-            exit 1
-          fi
+          set -Eeuo pipefail
+          codex --version
+          codex exec resume --help >/dev/null
 
-          # Cukup pakai 1 flag pamungkas ini aja sebelum 'exec'
-          codex --dangerously-bypass-approvals-and-sandbox exec "eksekusi perintah dari file prompt.md" 2>&1 | tee ai-response-recap.txt || true
-
-      - name: Collect changed files and AI recap
+      - name: Run Codex with session recovery
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
+          echo "Repository: $GITHUB_WORKSPACE"
+          echo "Project: MovieRo Android Kotlin App (com.moviro.app)"
+
+          bash .github/scripts/run-codex-with-recovery.sh prompt.md
+
+      - name: Collect changed files and recovery diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CODEX_HOME"
+
           git add -A
 
-          mkdir -p output_artifact
-          
-          # Buat file kosong untuk mencatat file yang dihapus
-          touch output_artifact/deleted_files.txt
+          mkdir -p output_artifact codex_diagnostics
+          : > output_artifact/deleted_files.txt
 
-          # Loop semua file yang berubah, ditambah, atau dihapus
-          for file in $(git diff --cached --name-only); do
-            if [ -f "$file" ]; then
-              # Jika file ada (ditambah/diubah), copy ke artifact
+          while IFS= read -r -d '' file; do
+            if [[ -e "$file" || -L "$file" ]]; then
               mkdir -p "output_artifact/$(dirname "$file")"
-              cp "$file" "output_artifact/$file"
+              cp -a "$file" "output_artifact/$file"
             else
-              # Jika file tidak ada (dihapus), catat namanya
-              echo "$file" >> output_artifact/deleted_files.txt
+              printf '%s\n' "$file" >> output_artifact/deleted_files.txt
             fi
-          done
+          done < <(git diff --cached --name-only -z)
 
-          # Memasukkan file recap respons AI
-          if [ -f ai-response-recap.txt ]; then
-            cp ai-response-recap.txt output_artifact/ai-response-recap.txt
+          if [[ -d "$CODEX_RECOVERY_DIR" ]]; then
+            cp -a "$CODEX_RECOVERY_DIR/." codex_diagnostics/
           fi
 
-      # --- INI ADALAH BAGIAN YANG SEBELUMNYA HILANG ---
-      - uses: actions/upload-artifact@v4
-        with:
-          name: codex-output-${{ github.sha }}
-          path: output_artifact/
+          if [[ -d "$CODEX_HOME/sessions" ]]; then
+            mkdir -p codex_diagnostics/sessions
+            cp -a "$CODEX_HOME/sessions/." codex_diagnostics/sessions/
+          fi
 
-  build_app:
-    name: Build Modified App
+          if [[ -d "$CODEX_HOME/recovery-checkpoint" ]]; then
+            mkdir -p codex_diagnostics/recovery-checkpoint
+            cp -a "$CODEX_HOME/recovery-checkpoint/." codex_diagnostics/recovery-checkpoint/
+          fi
+
+      - name: Save Codex session cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CODEX_HOME }}
+          key: codex-session-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload Codex changes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-output-${{ github.sha }}-${{ github.run_attempt }}
+          path: output_artifact/
+          retention-days: 14
+
+      - name: Upload Codex recovery diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-recovery-${{ github.sha }}-${{ github.run_attempt }}
+          path: codex_diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+
+  build:
+    name: Code Check, Test & Build
     needs: codex-run
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout Base Code
+      - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Download AI Artifact
+      - name: Download Codex changes
         uses: actions/download-artifact@v4
         with:
-          name: codex-output-${{ github.sha }}
-          path: ai_changes
+          name: codex-output-${{ github.sha }}-${{ github.run_attempt }}
+          path: codex_changes
 
-      - name: Apply AI Changes to Code
+      - name: Apply Codex changes to workspace
+        shell: bash
         run: |
-          if [ -f ai_changes/deleted_files.txt ]; then
-            while IFS= read -r file; do
-              rm -f "$file"
-            done < ai_changes/deleted_files.txt
-            rm ai_changes/deleted_files.txt
+          set -euo pipefail
+          if [[ -s "codex_changes/deleted_files.txt" ]]; then
+            while IFS= read -r deleted; do
+              [[ -z "$deleted" ]] && continue
+              rm -rf -- "$deleted"
+              parent_dir="$(dirname -- "$deleted")"
+              while [[ -n "$parent_dir" && "$parent_dir" != "." && "$parent_dir" != "/" ]]; do
+                rmdir "$parent_dir" 2>/dev/null || break
+                parent_dir="$(dirname -- "$parent_dir")"
+              done
+            done < "codex_changes/deleted_files.txt"
           fi
-          
-          cp -a ai_changes/. ./
-          rm -rf ai_changes
+
+          rm -f codex_changes/deleted_files.txt
+          if [[ -n "$(ls -A codex_changes 2>/dev/null || true)" ]]; then
+            cp -a codex_changes/. .
+          fi
+          rm -rf codex_changes
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -133,6 +288,17 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      - name: 🧹 Run Spotless Apply
+        run: ./gradlew spotlessApply --no-daemon
+        continue-on-error: true
+
+      - name: 🧹 Run Spotless Check
+        run: ./gradlew spotlessCheck --no-daemon
+        continue-on-error: true
+
+      - name: 🧪 Run Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
       - name: 🔐 Decode Keystore
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
@@ -140,20 +306,32 @@ jobs:
           mkdir -p app/build
           echo "$SIGNING_KEY" | base64 --decode > app/build/env-signing.jks
 
-      # PERBAIKAN: Teruskan environment variables dari GitHub Secrets ke Gradle
       - name: 🚀 Build APK Variants (Debug & Release)
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
           ALIAS: ${{ secrets.ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --stacktrace --no-daemon -Dorg.gradle.jvmargs="-Xmx4g"
+        run: ./gradlew assembleDebug assembleRelease --stacktrace --no-daemon -Dorg.gradle.jvmargs="-Xmx4g"
 
-      - name: Upload release APK (arm64-v8a)
+      - name: 📦 Upload Debug APK (arm64-v8a)
         uses: actions/upload-artifact@v4
         if: always()
         with:
+          name: screen-translator-debug-arm64
+          path: app/build/outputs/apk/debug/**/*arm64-v8a.apk
+          retention-days: 7
+
+      - name: 📦 Upload Release APK (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
           name: screen-translator-release-arm64
           path: app/build/outputs/apk/release/**/*arm64-v8a.apk
-          retention-days: 7
-          
+          retention-days: 30
+
+      - name: 📦 Upload Release APK (Universal)
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-translator-release-universal
+          path: app/build/outputs/apk/release/**/*universal.apk
+          retention-days: 30
