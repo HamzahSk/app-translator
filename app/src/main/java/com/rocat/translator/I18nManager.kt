@@ -12,7 +12,7 @@ class I18nManager(
 ) {
     private val strings: Map<String, String> = buildMap {
         putAll(loadCatalog("en"))
-        val normalizedLanguage = language.substringBefore('-').substringBefore('_').lowercase(Locale.ROOT)
+        val normalizedLanguage = catalogLanguage(language)
         if (normalizedLanguage != "en") putAll(loadCatalog(normalizedLanguage))
     }
 
@@ -36,4 +36,10 @@ class I18nManager(
             }
         }
     }.getOrElse { emptyMap() }
+}
+
+/** Assets retain the legacy Indonesian code, while modern locales use `id`. */
+internal fun catalogLanguage(language: String): String {
+    val normalized = language.substringBefore('-').substringBefore('_').lowercase(Locale.ROOT)
+    return if (normalized == "id") "in" else normalized
 }

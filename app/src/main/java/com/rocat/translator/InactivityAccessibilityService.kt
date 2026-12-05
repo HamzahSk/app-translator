@@ -72,7 +72,6 @@ class InactivityAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         handler.removeCallbacks(triggerTranslationRunnable)
-        serviceReady = false
     }
 
     override fun onDestroy() {

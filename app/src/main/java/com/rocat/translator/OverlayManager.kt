@@ -187,7 +187,7 @@ class OverlayManager(private val context: Context) {
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
@@ -214,7 +214,7 @@ class OverlayManager(private val context: Context) {
             val observerParams = WindowManager.LayoutParams(
                 1,
                 1,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
@@ -270,7 +270,7 @@ class OverlayManager(private val context: Context) {
             val params = WindowManager.LayoutParams(
                 boundingBox.width().coerceAtLeast(1),
                 boundingBox.height().coerceAtLeast(1),
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                overlayWindowType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {

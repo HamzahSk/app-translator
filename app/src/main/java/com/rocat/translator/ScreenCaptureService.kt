@@ -35,7 +35,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service that owns MediaProjection capture and delegates each frame to
@@ -70,7 +72,10 @@ class ScreenCaptureService : Service() {
     private val captureReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                "com.rocat.translator.CLEAR_OVERLAY" -> translationEngine.clearOverlays()
+                "com.rocat.translator.CLEAR_OVERLAY" -> {
+                    captureJob?.cancel()
+                    translationEngine.clearOverlays()
+                }
                 ACTION_CLEAR_PROCESSES -> clearAllProcesses()
                 else -> captureScreen()
             }
@@ -213,13 +218,16 @@ class ScreenCaptureService : Service() {
         val processId = "capture-${System.nanoTime()}"
         ProcessMonitor.start(processId, "Capture", "Waiting for latest screen frame")
         captureJob = serviceScope.launch(Dispatchers.IO) {
-            // Jika layar statis dan return null, seenggaknya canvas bug sudah dibersihkan
-            val image = imageReader?.acquireLatestImage()
-            if (image == null) {
-                ProcessMonitor.finish(processId, "No new screen frame available", "SKIPPED")
-                return@launch
-            }
+            var image: android.media.Image? = null
+            var bitmap: Bitmap? = null
+            var handedOff = false
             try {
+                // Acquisition can fail while the service is releasing its ImageReader.
+                image = imageReader?.acquireLatestImage()
+                if (image == null) {
+                    ProcessMonitor.finish(processId, "No new screen frame available", "SKIPPED")
+                    return@launch
+                }
                 ProcessMonitor.update(processId, "Capture", "Converting screen frame to bitmap", "RUNNING")
                 val planes = image.planes
                 val buffer = planes[0].buffer
@@ -227,14 +235,23 @@ class ScreenCaptureService : Service() {
                 val rowStride = planes[0].rowStride
                 val rowPadding = rowStride - pixelStride * image.width
 
-                val bitmap = Bitmap.createBitmap(
+                val frame = Bitmap.createBitmap(
                     image.width + rowPadding / pixelStride,
                     image.height,
                     Bitmap.Config.ARGB_8888,
                 )
-                bitmap.copyPixelsFromBuffer(buffer)
+                bitmap = frame
+                frame.copyPixelsFromBuffer(buffer)
 
-                translationEngine.processImage(bitmap)
+                // Serialize the handoff with scroll/pause broadcasts on the main thread.
+                // A cancelled capture must never start a fresh translation pipeline.
+                withContext(Dispatchers.Main) {
+                    ensureActive()
+                    if (!TranslationControlState.paused) {
+                        translationEngine.processImage(frame)
+                        handedOff = true
+                    }
+                }
                 ProcessMonitor.finish(processId, "Frame passed to TranslationEngine")
             } catch (e: kotlinx.coroutines.CancellationException) {
                 ProcessMonitor.finish(processId, "Capture cancelled", "CANCELLED")
@@ -244,7 +261,8 @@ class ScreenCaptureService : Service() {
                 translationEngine.clearOverlays()
                 Log.e("Translator", "Capture failed", e)
             } finally {
-                image.close()
+                image?.close()
+                if (!handedOff) bitmap?.recycle()
             }
         }
     }
@@ -349,6 +367,7 @@ class ScreenCaptureService : Service() {
         view.setOnTouchListener { _, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    captureJob?.cancel()
                     translationEngine.hardPause()
                     view.animate().translationX(0f).alpha(1f).setDuration(150).start()
                     downX = e.rawX
@@ -380,7 +399,7 @@ class ScreenCaptureService : Service() {
         val params = WindowManager.LayoutParams(
             size,
             size,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
