@@ -11,7 +11,6 @@ import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
 import android.widget.ImageButton
 import android.widget.TextView
@@ -26,6 +25,7 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.rocat.translator.ConfigManager
 import com.rocat.translator.I18nManager
+import com.rocat.translator.LanguageChoiceAdapter
 import com.rocat.translator.R
 
 /**
@@ -47,17 +47,19 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             setOnClickListener { dismiss() }
         }
         findViewById<TextView>(R.id.tvSettingsTitle).text = i18n.get("overlay_customization")
-        window?.setLayout((context.resources.displayMetrics.widthPixels * 0.94).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        window?.setLayout((context.resources.displayMetrics.widthPixels * 0.94).toInt(), (context.resources.displayMetrics.heightPixels * 0.9).toInt())
         val delay = findViewById<Slider>(R.id.sliderSettingsDelay)
         val delayLabel = findViewById<TextView>(R.id.tvSettingsDelay)
         fun setDelay(value: Float) {
             val v = (value * 2).toInt() / 2f
             delayLabel.text = String.format(i18n.get("inactivity_delay"), v)
-            config.inactivityDelayMs = (v * 1000).toLong()
         }
-        delay.value = (config.inactivityDelayMs / 1000f).coerceIn(.5f, 10f)
+        delay.value = (kotlin.math.round(config.inactivityDelayMs / 500f) / 2f).coerceIn(.5f, 10f)
         setDelay(delay.value)
-        delay.addOnChangeListener { _, v, _ -> setDelay(v) }
+        delay.addOnChangeListener { _, v, fromUser ->
+            setDelay(v)
+            if (fromUser) config.inactivityDelayMs = (v * 1000).toLong()
+        }
         bindSlider(
             R.id.sliderSettingsOpacity,
             R.id.tvSettingsOpacity,
@@ -143,7 +145,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         bindSlider(R.id.sliderSettingsMergeSize, R.id.tvSettingsMergeSize, config.mergeSizeTolerance, i18n.get("size_tolerance")) { config.mergeSizeTolerance = it }
         findViewById<AutoCompleteTextView>(R.id.spinnerAppLanguage).apply {
             val labels = listOf(i18n.get("system_default"), i18n.get("english"), i18n.get("indonesian"))
-            setAdapter(ArrayAdapter(context, android.R.layout.simple_list_item_1, labels))
+            setAdapter(LanguageChoiceAdapter(context, labels))
             setText(
                 labels[
                     when (config.appLanguage) {
@@ -166,10 +168,9 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             config.autoClearSeconds.toFloat(),
             i18n.get("auto_clear"),
         ) { config.autoClearSeconds = it.toInt() }
-        bindSlider(R.id.sliderSettingsBall, null, config.floatingBallSizeDp.toFloat(), null) {
+        bindSlider(R.id.sliderSettingsBall, R.id.tvSettingsBallSize, config.floatingBallSizeDp.toFloat(), i18n.get("floating_ball_size_value")) {
             config.floatingBallSizeDp = it.toInt()
         }
-        findViewById<TextView>(R.id.tvSettingsBallSize).text = i18n.get("floating_ball_size")
         val placement = findViewById<MaterialButtonToggleGroup>(R.id.settingsPlacement)
         findViewById<MaterialButton>(R.id.settingsDirect).text = i18n.get("placement_direct")
         findViewById<MaterialButton>(R.id.settingsLeft).text = i18n.get("placement_left")
@@ -223,8 +224,8 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
     private fun bindSlider(sliderId: Int, labelId: Int?, initial: Float, format: String?, save: (Float) -> Unit) {
         val slider = findViewById<Slider>(sliderId)
         val label = labelId?.let { findViewById<TextView>(it) }
-        fun apply(v: Float) {
-            save(v)
+        fun apply(v: Float, persist: Boolean = false) {
+            if (persist) save(v)
             if (label != null && format != null) {
                 label.text = if (format.contains("%s")) {
                     format.replace("%s", if (v == 0f) i18n.get("off") else "${v.toInt()}s")
@@ -239,6 +240,6 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         }
         slider.value = initial.coerceIn(slider.valueFrom, slider.valueTo)
         apply(slider.value)
-        slider.addOnChangeListener { _, v, _ -> apply(v) }
+        slider.addOnChangeListener { _, v, fromUser -> apply(v, fromUser) }
     }
 }

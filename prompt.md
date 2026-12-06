@@ -1,63 +1,53 @@
-# Perbaikan Bug & Penyempurnaan Lanjutan — Screen Translator (`com.rocat.translator`)
+# Penataan UI Terstruktur, Pengaturan Kondisional, Ikon Tombol & Mode Manual — Screen Translator (`com.rocat.translator`)
 
 Baca dan patuhi seluruh aturan kerja di `AGENTS.md` serta rujuk `ANALISIS_PROYEK.md` dan `PENYEMPURNAAN.md` sebelum mengubah kode. Pertahankan `minSdk 24`, `targetSdk 34`, JVM target 17, serta sinkronisasi katalog bahasa `i18n/en/strings.xml` dan `i18n/in/strings.xml`.
 
 ---
 
-## 1. Perbaikan Bug Auto-Detect di Mode Light
+## 1. Struktur UI yang Lebih Terarah & Pengaturan Kondisional (Conditional Settings)
 
-- **Masalah:** Pada mode **Light** (tema Green Tea/Matcha), opsi *Auto-Detect* tidak muncul atau tidak terlihat jelas, padahal di mode **Dark** muncul.
-- **Tugas:**
-  - Telusuri penyebab hilangnya/tidak munculnya *Auto-Detect* pada mode Light (cek apakah ada *filter* item spinner/dropdown, *color/tint* teks yang sama dengan latar belakang, visibilitas *view*, atau *state* saat *theme/locale* berubah).
-  - Pastikan opsi *Auto-Detect* selalu tersedia, terlihat jelas, dan berfungsi konsisten di mode **Light** maupun **Dark**.
-
----
-
-## 2. Perbaikan Pengelompokan Teks & Kesesuaian Balon Percakapan (Mode Auto)
-
-- **Masalah:** Pengelompokan blok teks komik/layar pada mode *Auto* masih kurang sesuai—balon percakapan terpecah, bergeser, atau menumpuk di area yang tidak pas (seperti terlihat pada hasil *overlay* komik).
-- **Tugas:**
-  - Audit ulang algoritma *grouping* / penggabungan blok teks OCR serta kalkulasi posisi & ukuran kotak/balon hasil terjemahan.
-  - Kelompokkan baris/blok teks yang berada dalam satu balon percakapan atau area dialog yang sama secara lebih akurat (perhatikan jarak vertikal/horizontal, alignment, batas balon/kontur jika tersedia, dan hindari menggabungkan teks antar-panel atau *sound effect*/label acak yang terpisah jauh).
-  - Pastikan posisi, ukuran, dan *wrapping* teks di dalam *overlay* mengikuti area balon/teks asli dengan rapi dan tidak keluar/menutupi bagian yang tidak semestinya.
+- **Organisasi Halaman & Menu Berdasarkan Fitur:**
+  - Susun ulang struktur UI di halaman utama dan layar/dialog pengaturan agar pengelompokan fitur lebih jelas, terarah, dan tidak bercampur aduk antara konfigurasi bahasa, mode pemicu/terjemahan, tampilan/overlay, manajemen paket bahasa, dan status izin/layanan.
+  - Gunakan *section header* yang ringkas, kartu/grup yang rapi dengan jarak konsisten, serta alur navigasi yang mudah dipahami pengguna.
+  - Pastikan semua elemen tetap nyaman diakses di tema terang (Matcha/Green Tea) maupun tema gelap (Midnight Blue) dengan *padding* bawah yang aman agar tidak tertutup kontrol layanan.
+- **Pengaturan Kondisional (Hanya Muncul Saat Fitur Diaktifkan):**
+  - Audit seluruh pengaturan di aplikasi dan sembunyikan (`GONE`) opsi/field turunan apabila fitur induk atau toggle terkait sedang tidak aktif/tidak dipilih.
+  - Contoh yang wajib diperhatikan (dan terapkan pola serupa pada pengaturan lain yang bergantung pada mode/toggle):
+    - Pengaturan/opsi khusus **Mode Online** (provider, model/custom model, API key, endpoint, mode response/completions, prompt, parameter lanjutan) hanya tampil relevan ketika mode **Online** aktif.
+    - Pengaturan/opsi khusus **Mode Otomatis** (seperti jeda/delay *inactivity* atau pemicu otomatis) hanya tampil saat mode **Otomatis** aktif, sedangkan opsi khusus **Mode Manual** hanya tampil saat mode **Manual** aktif.
+    - Pada **Overlay Customization**, opsi turunan seperti *Text color (#RRGGBB)* hanya muncul saat *Auto-Detect Source Text Color* dimatikan (`OFF`), atau *Outline color* / pengaturan khusus *Transparent Mode* menyesuaikan status toggle terkaitnya (termasuk memastikan nilai default/tersimpan tetap konsisten saat disembunyikan atau ditampilkan kembali).
+  - Animasi/transisi visibilitas antar-section atau *field* kondisional dibuat halus namun tetap ringan dan tidak membuat *layout* melompat secara kasar.
 
 ---
 
-## 3. Animasi Canvas Loading dengan Efek Shimmer (Gradasi Bergerak Kiri ke Kanan)
+## 2. Perbaikan & Penggantian Ikon Tombol (Modern, Jelas & Konsisten)
 
-- **Tugas:**
-  - Ganti/perbarui tampilan *loading* pada *canvas overlay* dengan **efek shimmer** (animasi *linear gradient* yang menyapu/bergerak mulus dari kiri ke kanan) di area blok/balon yang sedang diproses.
-  - Sesuaikan warna *shimmer* agar selaras dengan tema aktif (nuansa *matcha/green tea* lembut pada Light Mode dan *deep blue/slate* pada Dark Mode) serta tetap ringan di *main thread* (gunakan `ValueAnimator` / *render thread* yang aman dan hentikan/bersihkan animasi saat *overlay* di-clear, di-pause, atau di-destroy).
-
----
-
-## 4. Audit Alur Pipeline & Penyebab Delay Analisis OCR
-
-- **Masalah:** Analisis OCR terasa terlalu lambat / *delay*, dan ada kemungkinan proses yang tidak berakhir dengan benar atau konfigurasi/parameter yang kurang tepat.
-- **Tugas:**
-  - Telusuri seluruh alur sejak *capture* layar (`ScreenCaptureService`) -> konversi *frame*/bitmap -> *pre-processing* -> ML Kit OCR -> *language identification* -> *grouping* -> *translation* -> *rendering overlay*.
-  - Identifikasi dan perbaiki penyebab *delay* serta proses yang menggantung atau tidak selesai dengan benar, misalnya:
-    - Antrean / *job* lama yang tidak terbatalkan saat *frame* baru masuk atau saat *inactivity/scroll* terpicu.
-    - Ukuran *bitmap* / *downscaling* / konversi format gambar yang terlalu berat sebelum masuk OCR.
-    - Konfigurasi *recognizer*/model atau *dispatcher*/thread yang membuat antrean menumpuk.
-    - *Callback* / *listener* / *coroutine* yang tidak selesai atau tidak di-*cancel* pada *timeout* / *error* / *pause* / *stop*.
-  - Pastikan setiap *run* analisis memiliki *lifecycle* yang jelas, cepat merespons, dan bersih saat dihentikan.
+- **Perbarui Ikon Tombol & Kontrol:**
+  - Tinjau seluruh ikon pada tombol aksi utama, *toolbar*/header, *floating control*, tombol mode **Otomatis / Manual**, tombol *pause/resume/stop*, tombol tutup/aksi dialog, serta kontrol lainnya.
+  - Ganti ikon bawaan/generik yang kurang sesuai atau tampak kasar dengan *vector drawable* yang lebih bersih, modern, dan mudah dikenali maknanya.
+  - Pastikan ukuran ikon (*size*), *touch target* (minimal 48dp untuk tombol interaktif), *padding*, dan *tint* warna (`app:tint`) konsisten di tema **Light** maupun **Dark**.
 
 ---
 
-## 5. Penyesuaian UI Tambahan (Overlay Customization & Layar Lainnya)
+## 3. Penambahan Mode Manual (Pilih Area Sendiri) & Mode Otomatis
 
-- **Perapian Panel Overlay Customization & UI Lainnya:**
-  - Tinjau ulang *layout* pengaturan (termasuk *Overlay Customization* dan halaman/komponen UI lainnya) agar tampak lebih *chill*, modern, dan proporsional.
-  - Perhatikan detail visual seperti *slider* yang terpotong/tidak sejajar di ujung, label/nilai yang mepet, jarak antar-kontrol, konsistensi *card* & *input field*, serta pastikan seluruh string baru sudah ada di `i18n/en/strings.xml` dan `i18n/in/strings.xml` (dan tersinkron lewat `copyI18nAssets`).
+- **Dua Mode Alur Kerja (Otomatis & Manual):**
+  - Sediakan pilihan mode yang jelas antara **Otomatis** dan **Manual** (dapat diakses/diatur dari UI aplikasi dan/atau kontrol cepat layanan):
+    1. **Mode Otomatis:** Pertahankan alur yang sudah ada (deteksi/pemicu otomatis via *inactivity*/perubahan layar, OCR, *grouping* balon, dan *rendering overlay* otomatis).
+    2. **Mode Manual:** Memungkinkan pengguna **memilih/menggambar area (region/kotak seleksi) secara langsung di layar** yang ingin diterjemahkan saja, tanpa menerjemahkan seluruh layar secara otomatis.
+- **Alur Interaksi Mode Manual:**
+  - Saat mode Manual aktif dan dipicu (misalnya dari tombol/aksi *floating control* atau *trigger* manual), tampilkan *overlay* pemilih area di atas layar yang memungkinkan pengguna menyeret/menentukan *bounding box* area target (serta *adjust*/ulangi pilihan atau batalkan dengan mudah).
+  - Setelah area dipilih, ambil *frame* pada area tersebut (dengan memperhatikan batas/koordinat layar & *lifecycle* `MediaProjection`/bitmap secara aman), jalankan OCR + terjemahan khusus pada area terpilih, lalu tampilkan hasilnya pada *overlay*.
+  - Pastikan *touch event* pemilih area hanya aktif saat mode seleksi sedang dibuka dan dilepas/dibersihkan dengan rapi setelah selesai, dibatalkan, di-*pause*, atau layanan dihentikan.
 
 ---
 
-## 6. Verifikasi & Laporan
+## 4. Lokalisasi (`i18n`), Pengujian & Verifikasi
 
-- Tambahkan *unit/regression test* untuk perubahan logika *grouping*/resolusi bahasa/pembatalan pipeline jika memungkinkan.
-- Jalankan:
+- Tambahkan seluruh *string* UI baru untuk struktur fitur, pengaturan kondisional, dan mode **Otomatis / Manual** ke `i18n/en/strings.xml` dan `i18n/in/strings.xml` (pastikan jumlah *key*, *placeholder*, dan sinkronisasi aset `copyI18nAssets` tetap sesuai).
+- Tambahkan *unit test* untuk logika pemilihan mode Otomatis/Manual, visibilitas pengaturan kondisional, validasi/normalisasi koordinat area seleksi, dan perilaku terkait.
+- Jalankan verifikasi sesuai `AGENTS.md`:
   - `bash ./gradlew spotlessApply spotlessCheck --no-daemon`
   - `bash ./gradlew testDebugUnitTest assembleDebug --no-daemon`
   - `bash ./gradlew lintRelease --no-daemon`
-- Laporkan temuan akar masalah (terutama penyebab *delay* OCR dan bug mode Light), perubahan yang dilakukan, serta hasil pengujian.
+- Laporkan ringkasan struktur UI baru, daftar pengaturan kondisional, perubahan ikon tombol, cara kerja mode Manual, hasil pengujian, serta batasan jika pengujian dilakukan tanpa perangkat/emulator.

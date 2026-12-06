@@ -64,7 +64,7 @@
                         android:layout_height="wrap_content"
                         android:hint="Source Language (Comic)" android:tag="source_language_comic">
 
-                        <AutoCompleteTextView
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
                             android:id="@+id/spinnerSourceLanguage"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
@@ -79,7 +79,7 @@
                         android:layout_marginTop="12dp"
                         android:hint="Target Language (Translate to)" android:tag="target_language_translate_to">
 
-                        <AutoCompleteTextView
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
                             android:id="@+id/spinnerTargetLanguage"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
@@ -161,7 +161,7 @@
                         android:layout_marginTop="12dp"
                         android:hint="AI Provider" android:tag="ai_provider">
 
-                        <AutoCompleteTextView
+                        <com.google.android.material.textfield.MaterialAutoCompleteTextView
                             android:id="@+id/spinnerApiProvider"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"

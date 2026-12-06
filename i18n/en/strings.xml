@@ -124,4 +124,7 @@
     <string name="manage_packages">Manage language packages</string>
     <string name="package_manager_summary">Install OCR scripts and manage offline translation downloads.</string>
     <string name="stop_service">Stop service</string>
+    <string name="overlay_appearance">Overlay appearance</string>
+    <string name="dialogue_grouping">Dialogue grouping</string>
+    <string name="floating_ball_size_value">Floating control size: %d dp</string>
 </resources>

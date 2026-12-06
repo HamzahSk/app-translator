@@ -124,4 +124,7 @@
     <string name="manage_packages">Kelola paket bahasa</string>
     <string name="package_manager_summary">Pasang skrip OCR dan kelola unduhan terjemahan offline.</string>
     <string name="stop_service">Hentikan layanan</string>
+    <string name="overlay_appearance">Tampilan overlay</string>
+    <string name="dialogue_grouping">Pengelompokan dialog</string>
+    <string name="floating_ball_size_value">Ukuran kontrol mengambang: %d dp</string>
 </resources>

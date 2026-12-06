@@ -108,6 +108,8 @@ class ScreenCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "ACTION_STOP") {
+            captureJob?.cancel()
+            translationEngine.hardPause()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
 
@@ -160,6 +162,8 @@ class ScreenCaptureService : Service() {
                 object : android.media.projection.MediaProjection.Callback() {
                     override fun onStop() {
                         super.onStop()
+                        captureJob?.cancel()
+                        translationEngine.hardPause()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                         val stopBroadcast = Intent("com.rocat.translator.SERVICE_STOPPED")
@@ -242,13 +246,25 @@ class ScreenCaptureService : Service() {
                 )
                 bitmap = frame
                 frame.copyPixelsFromBuffer(buffer)
+                // Row-stride padding is not screen content and must never enter OCR.
+                val screenFrame = if (frame.width == image.width) {
+                    frame
+                } else {
+                    Bitmap.createBitmap(frame, 0, 0, image.width, image.height).also {
+                        bitmap = it
+                        frame.recycle()
+                    }
+                }
+                image.close()
+                image = null
+                ensureActive()
 
                 // Serialize the handoff with scroll/pause broadcasts on the main thread.
                 // A cancelled capture must never start a fresh translation pipeline.
                 withContext(Dispatchers.Main) {
                     ensureActive()
                     if (!TranslationControlState.paused) {
-                        translationEngine.processImage(frame)
+                        translationEngine.processImage(screenFrame)
                         handedOff = true
                     }
                 }
@@ -258,7 +274,11 @@ class ScreenCaptureService : Service() {
                 throw e
             } catch (e: Exception) {
                 ProcessMonitor.finish(processId, e.message ?: "Capture failed", "FAILED")
-                translationEngine.clearOverlays()
+                ensureActive()
+                withContext(Dispatchers.Main) {
+                    ensureActive()
+                    translationEngine.clearOverlays()
+                }
                 Log.e("Translator", "Capture failed", e)
             } finally {
                 image?.close()
@@ -324,6 +344,7 @@ class ScreenCaptureService : Service() {
 
     private var controlBall: View? = null
     private var controlParams: WindowManager.LayoutParams? = null
+    private val controlHideHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private fun showControlBall() {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val ballConfig = ConfigManager(this)
@@ -354,15 +375,14 @@ class ScreenCaptureService : Service() {
         var downY = 0f
         var startX = 0
         var startY = 0
-        val hideHandler = android.os.Handler(android.os.Looper.getMainLooper())
         val hideRunnable =
             Runnable {
                 val edge = if ((controlParams?.x ?: 0) < resources.displayMetrics.widthPixels / 2) 0 else resources.displayMetrics.widthPixels - size
                 view.animate().translationX((edge - (controlParams?.x ?: 0)).toFloat()).alpha(.5f).setDuration(250).start()
             }
         fun scheduleHide() {
-            hideHandler.removeCallbacks(hideRunnable)
-            hideHandler.postDelayed(hideRunnable, 5000)
+            controlHideHandler.removeCallbacksAndMessages(null)
+            controlHideHandler.postDelayed(hideRunnable, 5000)
         }
         view.setOnTouchListener { _, e ->
             when (e.action) {
@@ -415,6 +435,8 @@ class ScreenCaptureService : Service() {
         scheduleHide()
     }
     private fun removeControlBall() {
+        controlHideHandler.removeCallbacksAndMessages(null)
+        controlBall?.animate()?.cancel()
         controlBall?.let { runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) } }
         controlBall = null
     }

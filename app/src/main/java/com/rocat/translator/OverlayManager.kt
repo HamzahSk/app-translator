@@ -7,7 +7,6 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.Layout
@@ -16,7 +15,6 @@ import android.text.TextPaint
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.TextView
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -30,10 +28,67 @@ class OverlayManager(private val context: Context) {
     private val activeViews = CopyOnWriteArrayList<View>()
     private val loadingViews = ConcurrentHashMap<String, View>()
 
+    private var shimmerProgress = 0f
+    private var shimmerAnimator: android.animation.ValueAnimator? = null
+
+    private inner class ShimmerView : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val matrix = android.graphics.Matrix()
+        private val base = Color.parseColor(if (overlayDark(context)) "#1D2C42" else "#E6EFE8")
+        private val highlight = Color.parseColor(if (overlayDark(context)) "#3A5875" else "#C8DEC9")
+        private var gradient: android.graphics.LinearGradient? = null
+        private val radius = dpToPx(config.bubbleCornerRadius).toFloat()
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            gradient = android.graphics.LinearGradient(
+                0f,
+                0f,
+                w.coerceAtLeast(1).toFloat(),
+                0f,
+                intArrayOf(base, highlight, base),
+                floatArrayOf(0f, .5f, 1f),
+                android.graphics.Shader.TileMode.CLAMP,
+            )
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            matrix.setTranslate((shimmerProgress * 2f - 1f) * width, 0f)
+            gradient?.setLocalMatrix(matrix)
+            paint.shader = gradient
+            canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, paint)
+        }
+    }
+
+    private fun updateShimmer() {
+        if (loadingViews.isEmpty()) {
+            shimmerAnimator?.cancel()
+            shimmerAnimator?.removeAllUpdateListeners()
+            shimmerAnimator = null
+            return
+        }
+        val enabled = if (android.os.Build.VERSION.SDK_INT >= 26) {
+            android.animation.ValueAnimator.areAnimatorsEnabled()
+        } else {
+            android.provider.Settings.Global.getFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f
+        }
+        if (!enabled || shimmerAnimator != null) return
+        shimmerAnimator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1400L
+            repeatCount = android.animation.ValueAnimator.INFINITE
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener {
+                shimmerProgress = it.animatedValue as Float
+                loadingViews.values.forEach { view -> view.invalidate() }
+            }
+            start()
+        }
+    }
+
     private val generation = java.util.concurrent.atomic.AtomicLong()
 
     @Volatile private var batchId = 0L
     private var batchView: View? = null
+    private var autoClearRunnable: Runnable? = null
     private val customTypeface: Typeface? by lazy {
         runCatching { Typeface.createFromAsset(context.assets, "fonts/comic_font.ttf") }.getOrNull()
     }
@@ -48,7 +103,7 @@ class OverlayManager(private val context: Context) {
 
     // FASE 6 FIX: Adjustable line-spacing so translated lines don't collide.
     private companion object {
-        const val LINE_SPACING_ADD = 4f
+        const val LINE_SPACING_ADD = 0f
         const val LINE_SPACING_MULTIPLIER = 1.2f
     }
 
@@ -80,19 +135,20 @@ class OverlayManager(private val context: Context) {
                         // the canvas/bubble anchor remains tied to the OCR bounds.
                         val resolvedTextColor = if (config.autoDetectTextColor) bubble.detectedTextColor else Color.parseColor(config.bubbleTextColor)
                         paint.color = resolvedTextColor
-                        val padding = dpToPx(10)
+                        val padding = minOf(dpToPx(6), original.width() / 8, original.height() / 8)
                         // Gunakan ukuran kotak OCR seutuhnya agar teks tidak kekecilan
-                        val maxWidth = original.width().coerceAtLeast(1)
-                        val maxHeight = original.height().coerceAtLeast(1)
+                        val maxWidth = (original.width() - padding * 2).coerceAtLeast(1)
+                        val maxHeight = (original.height() - padding * 2).coerceAtLeast(1)
                         val density = resources.displayMetrics.scaledDensity
-                        val textSize = if (config.autoTextFitEnabled) findFittingTextSize(bubble.text, maxWidth, maxHeight, density) else config.overlayTextSize.toFloat() * density
+                        val fittingSize = findFittingTextSize(bubble.text, maxWidth, maxHeight, density)
+                        val textSize = if (config.autoTextFitEnabled) fittingSize else minOf(fittingSize, config.overlayTextSize.toFloat() * density)
                         paint.textSize = textSize
                         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                             color = paint.color
                             this.textSize = paint.textSize
                             typeface = paint.typeface
                         }
-                        var layout = StaticLayout.Builder.obtain(bubble.text, 0, bubble.text.length, textPaint, maxWidth)
+                        val layout = StaticLayout.Builder.obtain(bubble.text, 0, bubble.text.length, textPaint, maxWidth)
                             .setAlignment(
                                 when (config.placementMode) {
                                     "left" -> Layout.Alignment.ALIGN_NORMAL
@@ -103,32 +159,9 @@ class OverlayManager(private val context: Context) {
                             .setIncludePad(false)
                             .setLineSpacing(LINE_SPACING_ADD, LINE_SPACING_MULTIPLIER)
                             .build()
-                        val contentWidth = if (config.autoTextFitEnabled) {
-                            (0 until layout.lineCount).maxOfOrNull { line ->
-                                kotlin.math.ceil(layout.getLineWidth(line).toDouble()).toInt()
-                            }?.coerceIn(1, maxWidth) ?: 1
-                        } else {
-                            layout.width
-                        }
-                        if (config.autoTextFitEnabled && contentWidth != layout.width) {
-                            layout = StaticLayout.Builder.obtain(bubble.text, 0, bubble.text.length, textPaint, contentWidth)
-                                .setAlignment(
-                                    when (config.placementMode) {
-                                        "left" -> Layout.Alignment.ALIGN_NORMAL
-                                        "right" -> Layout.Alignment.ALIGN_OPPOSITE
-                                        else -> Layout.Alignment.ALIGN_CENTER
-                                    },
-                                )
-                                .setIncludePad(false)
-                                .setLineSpacing(LINE_SPACING_ADD, LINE_SPACING_MULTIPLIER)
-                                .build()
-                        }
-                        val width = contentWidth + padding * 2
-                        val height = layout.height + padding * 2
-                        r.left = original.centerX() - width / 2
-                        r.right = r.left + width
-                        r.top = original.centerY() - height / 2
-                        r.bottom = r.top + height
+                        // Preserve the OCR anchor and available width. Shrinking/rebuilding
+                        // a fitted layout can wrap it again and exceed its measured height.
+                        r.set(original)
 
                         // Tentukan radius: pill shape (height/2) untuk auto, atau dari setting untuk manual
                         val cornerRadius = dpToPx(config.bubbleCornerRadius).toFloat()
@@ -172,7 +205,8 @@ class OverlayManager(private val context: Context) {
                             )
                             paint.style = Paint.Style.FILL
                         }
-                        canvas.translate((r.left + padding).toFloat(), (r.top + padding).toFloat())
+                        canvas.clipRect(r.left + padding, r.top + padding, r.right - padding, r.bottom - padding)
+                        canvas.translate((r.left + padding).toFloat(), (r.top + padding + ((maxHeight - layout.height) / 2).coerceAtLeast(0)).toFloat())
                         if (config.isTransparentModeEnabled) {
                             textPaint.style = Paint.Style.STROKE
                             textPaint.strokeWidth = dpToPx(config.outlineThickness.toInt()).toFloat()
@@ -230,15 +264,9 @@ class OverlayManager(private val context: Context) {
 
             val autoClear = config.autoClearSeconds
             if (autoClear > 0) {
-                handler.postDelayed({
-                    try {
-                        if (batchId == id) {
-                            windowManager.removeView(view)
-                            activeViews.remove(view)
-                            batchView = null
-                        }
-                    } catch (_: IllegalArgumentException) {}
-                }, autoClear * 1000L)
+                val clear = Runnable { if (batchId == id) clearOverlaysInternal() }
+                autoClearRunnable = clear
+                handler.postDelayed(clear, autoClear * 1000L)
             }
         }
     }
@@ -263,22 +291,16 @@ class OverlayManager(private val context: Context) {
         handler.post {
             if (expected != generation.get() || TranslationControlState.paused) return@post
             if (boundingBox.isEmpty) return@post
-            val view = TextView(context).apply {
-                text = "…"
-                setTextColor(overlayInk(context))
-                textSize = 18f
-                gravity = Gravity.CENTER
-                background = GradientDrawable().apply {
-                    setColor(overlaySurface(context))
-                    setStroke(dpToPx(1), overlayAccent(context))
-                    cornerRadius = dpToPx(config.bubbleCornerRadius).toFloat()
-                }
+            loadingViews.remove(key)?.let { previous ->
+                runCatching { windowManager.removeView(previous) }
+                activeViews.remove(previous)
             }
+            val view = ShimmerView()
             val params = WindowManager.LayoutParams(
                 boundingBox.width().coerceAtLeast(1),
                 boundingBox.height().coerceAtLeast(1),
                 overlayWindowType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
@@ -289,6 +311,7 @@ class OverlayManager(private val context: Context) {
                 windowManager.addView(view, params)
                 activeViews.add(view)
                 loadingViews[key] = view
+                updateShimmer()
             }
         }
     }
@@ -299,6 +322,7 @@ class OverlayManager(private val context: Context) {
                 runCatching { windowManager.removeView(view) }
                 activeViews.remove(view)
             }
+            updateShimmer()
             drawTranslationBubble(translatedText, boundingBox)
         }
     }
@@ -309,6 +333,7 @@ class OverlayManager(private val context: Context) {
                 runCatching { windowManager.removeView(view) }
                 activeViews.remove(view)
             }
+            updateShimmer()
         }
     }
 
@@ -320,6 +345,8 @@ class OverlayManager(private val context: Context) {
     }
 
     private fun clearOverlaysInternal() {
+        autoClearRunnable?.let { handler.removeCallbacks(it) }
+        autoClearRunnable = null
         batchId++
         for (view in activeViews) {
             try {
@@ -328,6 +355,7 @@ class OverlayManager(private val context: Context) {
         }
         activeViews.clear()
         loadingViews.clear()
+        updateShimmer()
         batchView = null
     }
 }

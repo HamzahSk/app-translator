@@ -24,8 +24,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -45,9 +47,8 @@ import kotlin.coroutines.resumeWithException
  * single bubble that:
  *  - has a combined bounding box ([rect])
  *  - holds the concatenated original text ([text], joined with `\n`)
- *  - remembers the average line height ([lineHeight]) of its source block(s), so
- *    downstream code (and the merge heuristic itself) can compare font sizes and
- *    refuse to fuse a tiny dialogue line with a giant SFX burst.
+ *  - retains source line geometry so grouping can reject incompatible font sizes
+ *    and refuse to fuse a tiny dialogue line with a giant SFX burst.
  */
 data class MergedBlock(
     val text: String,
@@ -61,8 +62,8 @@ data class MergedBlock(
 /**
  * Coordinates OCR, language identification, offline/online translation, and overlay rendering.
  *
- * ML Kit clients are cached lazily and all public processing is cancellation-aware so a new
- * screen interaction can stop stale work before it renders an overlay.
+ * Native ML Kit tasks own their clients/bitmaps until completion. Coroutine cancellation
+ * stops stale rendering immediately, while a task limiter bounds outstanding native OCR.
  */
 class TranslationEngine(private val context: Context) {
 
@@ -76,10 +77,19 @@ class TranslationEngine(private val context: Context) {
 
     @Volatile private var activeJob: Job? = null
 
-    @Volatile private var activeProcessId: String? = null
+    private val processIdRef = java.util.concurrent.atomic.AtomicReference<String?>()
+    private var activeProcessId: String?
+        get() = processIdRef.get()
+        set(value) {
+            processIdRef.set(value)
+        }
 
     @Volatile private var networkAvailable = true
     private val pipelineMutex = Mutex()
+
+    // A cancelled coroutine cannot stop a native Task. Keep its permit until completion
+    // so repeated scroll/capture events cannot accumulate unbounded native OCR work.
+    private val ocrSlots = OcrTaskLimiter(2)
 
     private val statusBarHeight: Int by lazy {
         val resourceId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -89,23 +99,17 @@ class TranslationEngine(private val context: Context) {
     // Lazy: network client is only built when online mode is actually used.
     private val onlineTranslator by lazy { OnlineTranslator(context) }
 
-    private data class PipelineSettings(val sourceLanguage: String, val targetLanguage: String, val mode: String)
+    private data class PipelineSettings(val sourceLanguage: String, val targetLanguage: String, val mode: String, val loadingPrefix: String) {
+        fun loadingKey(suffix: String): String = "$loadingPrefix:$suffix"
+    }
 
-    private val scanningIndicatorKey = "phase7_scanning"
-
-    // PHASE 7 FIX: Show a visible loading bubble and force Android to render it
-    // before the CPU-heavy OCR grabs all cores. withContext(Main) flushes the
-    // queued overlay draw onto the UI thread, then delay(50) gives the system
-    // a rendering window.
-    private suspend fun showScanningIndicator() {
+    private suspend fun showScanningIndicator(settings: PipelineSettings) {
         val metrics = context.resources.displayMetrics
-        val density = metrics.density
         val width = (metrics.widthPixels * 0.42f).toInt().coerceAtLeast(1)
-        val height = (48 * density).toInt()
+        val height = (48 * metrics.density).toInt()
         val left = (metrics.widthPixels - width) / 2
         val top = metrics.heightPixels / 3
-        drawLoading(Rect(left, top, left + width, top + height), scanningIndicatorKey)
-        delay(50)
+        drawLoading(Rect(left, top, left + width, top + height), settings.loadingKey("scan"))
     }
 
     private suspend fun drawLoading(bounds: Rect, key: String) = withContext(Dispatchers.Main) {
@@ -119,7 +123,8 @@ class TranslationEngine(private val context: Context) {
     private suspend fun <T> mlKitCall(tag: String, block: suspend () -> T): T? = try {
         withTimeout(ML_KIT_TIMEOUT_MS) { block() }
     } catch (e: TimeoutCancellationException) {
-        Log.e("Translator", "$tag timed out after ${ML_KIT_TIMEOUT_MS}ms", e)
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        Log.e("Translator", "$tag timed out after ${ML_KIT_TIMEOUT_MS}ms")
         null
     }
 
@@ -136,28 +141,51 @@ class TranslationEngine(private val context: Context) {
     }
 
     private suspend fun recognize(code: String, bitmap: Bitmap, tag: String): Text? {
-        kotlinx.coroutines.currentCoroutineContext().ensureActive()
-        // ML Kit Tasks do not cancel with the coroutine. Give OCR its own bitmap lease,
-        // released only by task completion, so scrolling can cancel the pipeline immediately.
-        val owned = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-        val recognizer = try {
-            createRecognizer(code)
-        } catch (e: Exception) {
-            owned.recycle()
-            throw e
+        // Bound queueing and native execution separately. Capture a lease outside the
+        // timeout return value so prompt timeout cancellation cannot lose a permit.
+        var lease: OcrTaskLimiter.Lease? = null
+        var handedOff = false
+        try {
+            withTimeout(20_000L) { lease = ocrSlots.acquire() }
+            val acquired = checkNotNull(lease)
+            handedOff = true
+            return recognizeWithPermit(code, bitmap, tag, acquired)
+        } finally {
+            if (!handedOff) lease?.close()
         }
-        val task = try {
-            recognizer.process(InputImage.fromBitmap(owned, 0))
-        } catch (e: Exception) {
-            owned.recycle()
-            recognizer.close()
-            throw e
+    }
+
+    private suspend fun recognizeWithPermit(code: String, bitmap: Bitmap, tag: String, lease: OcrTaskLimiter.Lease): Text? {
+        var taskOwnsResources = false
+        var owned: Bitmap? = null
+        var recognizer: TextRecognizer? = null
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val image = checkNotNull(bitmap.copy(Bitmap.Config.ARGB_8888, false))
+            owned = image
+            val client = createRecognizer(code)
+            recognizer = client
+            val task = client.process(InputImage.fromBitmap(image, 0))
+            task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
+                try {
+                    client.close()
+                } finally {
+                    image.recycle()
+                    lease.close()
+                }
+            }
+            taskOwnsResources = true
+            return mlKitCall(tag) { task.await() }
+        } finally {
+            if (!taskOwnsResources) {
+                try {
+                    recognizer?.close()
+                } finally {
+                    owned?.recycle()
+                    lease.close()
+                }
+            }
         }
-        task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
-            recognizer.close()
-            owned.recycle()
-        }
-        return mlKitCall(tag) { task.await() }
     }
 
     private suspend fun identifyLanguage(text: String): String? {
@@ -178,17 +206,25 @@ class TranslationEngine(private val context: Context) {
         activeJob?.cancel()
         overlayManager.clearOverlays()
         activeProcessId?.let { ProcessMonitor.finish(it, "Superseded by a newer capture", "CANCELLED") }
-        val settings = PipelineSettings(config.sourceLanguage, config.targetLanguage, config.translationMode)
         val processId = "translation-${System.nanoTime()}"
+        val settings = PipelineSettings(config.sourceLanguage, config.targetLanguage, config.translationMode, processId)
         activeProcessId = processId
         ProcessMonitor.start(processId, "Pipeline", "Queued for OCR")
         activeJob = scope.launch(Dispatchers.IO) {
             try {
                 pipelineMutex.withLock {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    processImageInternal(bitmap, settings)
+                    withTimeout(90_000L) { processImageInternal(bitmap, settings) }
                 }
                 ProcessMonitor.finish(processId, "OCR and translation pipeline completed")
+            } catch (timeout: TimeoutCancellationException) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                ProcessMonitor.finish(processId, "Pipeline deadline exceeded", "FAILED")
+                withContext(Dispatchers.Main) {
+                    if (activeProcessId == processId && !TranslationControlState.paused) {
+                        android.widget.Toast.makeText(context, I18nManager(context).get("pipeline_failed"), android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             } catch (ce: CancellationException) {
                 ProcessMonitor.finish(processId, "Pipeline cancelled", "CANCELLED")
                 throw ce
@@ -201,7 +237,7 @@ class TranslationEngine(private val context: Context) {
                     }
                 }
             } finally {
-                if (activeProcessId == processId) activeProcessId = null
+                processIdRef.compareAndSet(processId, null)
             }
         }.also { job ->
             // Completion runs even if cancellation happens before launch starts.
@@ -211,7 +247,7 @@ class TranslationEngine(private val context: Context) {
 
     private suspend fun processImageInternal(bitmap: Bitmap, settings: PipelineSettings) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
-        showScanningIndicator()
+        showScanningIndicator(settings)
         try {
             if (settings.sourceLanguage == "auto") {
                 val installedCodes = listOf("ja", "ko", "zh", "hi", "en")
@@ -219,8 +255,9 @@ class TranslationEngine(private val context: Context) {
             } else {
                 try {
                     val text = recognize(settings.sourceLanguage, bitmap, "OCR")
-                    overlayManager.removeLoading(scanningIndicatorKey)
-                    if (text != null && text.text.isNotBlank()) identifyAndTranslate(text, bitmap, settings)
+                    overlayManager.removeLoading(settings.loadingKey("scan"))
+                    checkNotNull(text) { "OCR timed out" }
+                    if (text.text.isNotBlank()) identifyAndTranslate(text, bitmap, settings)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -228,38 +265,31 @@ class TranslationEngine(private val context: Context) {
                 }
             }
         } finally {
-            overlayManager.removeLoading(scanningIndicatorKey)
+            overlayManager.removeLoading(settings.loadingKey("scan"))
         }
     }
 
     private suspend fun runFallbackChain(codes: List<String>, bitmap: Bitmap, settings: PipelineSettings) {
-        var lastFailure: Exception? = null
-        var best: Text? = null
-        var bestScore = 0
-        for (code in codes) {
-            kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            val text = try {
-                recognize(code, bitmap, "OCR-$code")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                lastFailure = e
-                null
-            }
-            if (text != null) {
-                val score = ocrCandidateScore(code, text.text)
-                if (score > bestScore) {
-                    best = text
-                    bestScore = score
+        val candidates = coroutineScope {
+            codes.map { code ->
+                async {
+                    try {
+                        code to recognize(code, bitmap, "OCR-$code")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        code to null
+                    }
                 }
-            }
+            }.awaitAll()
         }
-        overlayManager.removeLoading(scanningIndicatorKey)
+        val best = candidates.filter { it.second != null }.maxByOrNull { (code, text) -> ocrCandidateScore(code, text!!.text) }?.second
+        overlayManager.removeLoading(settings.loadingKey("scan"))
         val selected = best
         if (selected != null) {
             identifyAndTranslate(selected, bitmap, settings)
-        } else if (lastFailure != null) {
-            throw lastFailure
+        } else {
+            error("No OCR recognizer completed; check OCR modules")
         }
     }
 
@@ -302,14 +332,16 @@ class TranslationEngine(private val context: Context) {
         var releaseTranslator: (() -> Unit) = { translator.close() }
         try {
             mergedBlocks.forEachIndexed { index, block ->
-                adjustedBoundingBox(block.rect)?.let { drawLoading(it, "offline_$index") }
+                adjustedBoundingBox(block.rect)?.let { drawLoading(it, settings.loadingKey("offline_$index")) }
             }
-            translator.downloadModelIfNeeded().also { task ->
-                releaseTranslator = {
-                    task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { translator.close() }
-                    Unit
-                }
-            }.await()
+            withTimeout(30_000L) {
+                translator.downloadModelIfNeeded().also { task ->
+                    releaseTranslator = {
+                        task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { translator.close() }
+                        Unit
+                    }
+                }.await()
+            }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val translatedBubbles = mutableListOf<OverlayManager.Bubble>()
             for ((index, block) in mergedBlocks.withIndex()) {
@@ -330,7 +362,7 @@ class TranslationEngine(private val context: Context) {
                     if (translatedText.isNotBlank()) {
                         translatedBubbles += OverlayManager.Bubble(translatedText, rect, block.rotation, block.sampledColor, block.detectedTextColor)
                     }
-                    overlayManager.removeLoading("offline_$index")
+                    overlayManager.removeLoading(settings.loadingKey("offline_$index"))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -350,7 +382,7 @@ class TranslationEngine(private val context: Context) {
         } catch (e: Exception) {
             throw e
         } finally {
-            mergedBlocks.indices.forEach { overlayManager.removeLoading("offline_$it") }
+            mergedBlocks.indices.forEach { overlayManager.removeLoading(settings.loadingKey("offline_$it")) }
             releaseTranslator()
         }
     }
@@ -365,7 +397,7 @@ class TranslationEngine(private val context: Context) {
         if (blocks.isEmpty()) return
         blocks.forEachIndexed { index, block ->
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            drawLoading(adjustedBoundingBox(block.rect)!!, index.toString())
+            drawLoading(adjustedBoundingBox(block.rect)!!, settings.loadingKey(index.toString()))
         }
         try {
             val translated = onlineTranslator.translateBatch(blocks.map { it.text }, settings.targetLanguage)
@@ -399,7 +431,7 @@ class TranslationEngine(private val context: Context) {
             Log.e("Translator", "Online batch translation failed")
             if (!networkAvailable) translateBlocks(visionText, sourceLangCode, bitmap, settings) else throw e
         } finally {
-            blocks.indices.forEach { overlayManager.removeLoading(it.toString()) }
+            blocks.indices.forEach { overlayManager.removeLoading(settings.loadingKey(it.toString())) }
         }
     }
 
@@ -437,112 +469,64 @@ class TranslationEngine(private val context: Context) {
         overlayManager.clearOverlays()
     }
 
-    // PHASE 8 FIX: Smart OCR block merging.
-    //
-    // ML Kit often returns one speech bubble as several [Text.TextBlock] entries
-    // (each line is sometimes its own block). Drawing each one separately
-    // produces overlapping stacked overlays. We greedily walk the blocks in
-    // top-to-bottom order and fuse them into a [MergedBlock] when all three
-    // conditions hold:
-    //
-    //  1. Vertical proximity — the gap between the previous block's bottom and
-    //     the next block's top is less than [MERGE_VERTICAL_GAP_MULTIPLIER]
-    //     times the average line height. This prevents fusing bubbles that are
-    //     several lines apart.
-    //  2. Same column — the horizontal ranges overlap or sit very close
-    //     together ([MERGE_HORIZONTAL_GAP_RATIO] of the wider block). Blocks
-    //     that sit in clearly different columns stay separate.
-    //  3. Similar font size — the per-line height of both blocks differs by at
-    //     most [MERGE_SIZE_TOLERANCE]. A tiny dialogue line next to a giant SFX
-    //     burst therefore stays separated even when their boxes touch.
-    //
-    // If merged, the text is joined with `\n` and the bounding box becomes the
-    // union of both rectangles.
-    private fun mergeBlocks(blocks: List<Text.TextBlock>, bitmap: Bitmap): List<MergedBlock> {
-        val allLines = blocks.flatMap { it.lines }
-        val fragments = allLines.mapNotNull { line ->
+    private suspend fun mergeBlocks(blocks: List<Text.TextBlock>, bitmap: Bitmap): List<MergedBlock> {
+        val fragments = blocks.flatMap { it.lines }.mapNotNull { line ->
             val rect = line.boundingBox ?: return@mapNotNull null
             if (line.text.isBlank() || rect.isEmpty) return@mapNotNull null
             val rotation = if (config.isAutoRotateEnabled) {
-                line.cornerPoints?.takeIf {
-                    it.size >= 2
-                }?.let { p -> Math.toDegrees(kotlin.math.atan2((p[1].y - p[0].y).toDouble(), (p[1].x - p[0].x).toDouble())).toFloat() } ?: 0f
+                line.cornerPoints?.takeIf { it.size >= 2 }?.let { p ->
+                    Math.toDegrees(kotlin.math.atan2((p[1].y - p[0].y).toDouble(), (p[1].x - p[0].x).toDouble())).toFloat()
+                } ?: 0f
             } else {
                 0f
             }
-            val backgroundColor = getDominantBackgroundColor(bitmap, rect)
-            MergedBlock(
-                line.text.trim(),
-                Rect(rect),
-                rect.height().toFloat(),
-                rotation,
-                backgroundColor,
-                getBodyTextColor(bitmap, rect, backgroundColor),
+            MergedBlock(line.text.trim(), Rect(rect), rect.height().toFloat(), rotation)
+        }
+        val groups = groupDialogueLines(
+            fragments.map { DialogueLine(it.rect.left, it.rect.top, it.rect.right, it.rect.bottom, it.rotation) },
+            config.mergeVerticalGapMultiplier,
+            config.mergeHorizontalGapRatio,
+            config.mergeSizeTolerance,
+        ) { a, b -> hasPanelBoundary(bitmap, fragments[a].rect, fragments[b].rect) }
+        return groups.map { indices ->
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val first = fragments[indices.first()]
+            val rect = Rect(first.rect)
+            indices.forEach { rect.union(fragments[it].rect) }
+            val bg = getDominantBackgroundColor(bitmap, rect)
+            first.copy(
+                text = indices.joinToString("\n") { fragments[it].text },
+                rect = rect,
+                sampledColor = bg,
+                detectedTextColor = if (config.autoDetectTextColor) getBodyTextColor(bitmap, rect, bg) else android.graphics.Color.BLACK,
             )
         }
-        if (fragments.isEmpty()) return emptyList()
+    }
 
-        // Sort top-to-bottom; for blocks sharing a row, left-to-right. This keeps
-        // a single bubble's fragments in the right read order before fusing.
-        val sorted = fragments.sortedWith(
-            compareBy<MergedBlock> { it.rect.top }
-                .thenBy { it.rect.left },
-        )
-
-        val merged = mutableListOf<MergedBlock>()
-
-        for (next in sorted) {
-            var mergedIntoExisting = false
-
-            // Cek dari grup terbaru ke terlama agar lebih akurat secara spasial
-            for (i in merged.indices.reversed()) {
-                val current = merged[i]
-                val avgLineHeight = maxOf(current.lineHeight, next.lineHeight)
-
-                // Jarak vertikal dihitung dari ujung bawah grup (union) ke ujung atas baris baru
-                val verticalGap = (next.rect.top - current.rect.bottom).coerceAtLeast(0)
-                val closeVertically = verticalGap <= config.mergeVerticalGapMultiplier * avgLineHeight
-
-                val overlapHorizontally = next.rect.left <= current.rect.right &&
-                    next.rect.right >= current.rect.left
-
-                val widthA = current.rect.width()
-                val widthB = next.rect.width()
-                val maxWidth = maxOf(widthA, widthB).coerceAtLeast(1)
-
-                val horizontalGap = when {
-                    overlapHorizontally -> 0
-                    next.rect.left > current.rect.right -> next.rect.left - current.rect.right
-                    else -> current.rect.left - next.rect.right
-                }
-
-                val closeHorizontally = horizontalGap < config.mergeHorizontalGapRatio * maxWidth
-                val sizeTolerance = maxOf(current.lineHeight, next.lineHeight) * config.mergeSizeTolerance
-                val similarSize = kotlin.math.abs(current.lineHeight - next.lineHeight) <= sizeTolerance
-
-                // Jika memenuhi syarat, gabungkan ke dalam grup ini
-                if (closeVertically && closeHorizontally && similarSize) {
-                    val union = Rect(current.rect).apply { union(next.rect) }
-                    merged[i] = MergedBlock(
-                        text = current.text + "\n" + next.text,
-                        rect = union,
-                        lineHeight = avgLineHeight,
-                        rotation = (current.rotation + next.rotation) / 2f,
-                        sampledColor = current.sampledColor,
-                        detectedTextColor = current.detectedTextColor,
-                    )
-                    mergedIntoExisting = true
-                    break
-                }
-            }
-
-            // Jika tidak cocok dengan grup mana pun, buat grup/balon baru
-            if (!mergedIntoExisting) {
-                merged.add(next)
-            }
+    /** A continuous contrasting stripe in the gap is evidence of a panel/bubble border. */
+    private fun hasPanelBoundary(bitmap: Bitmap, a: Rect, b: Rect): Boolean {
+        val left = maxOf(a.left, b.left).coerceIn(0, bitmap.width - 1)
+        val right = minOf(a.right, b.right).coerceIn(left, bitmap.width - 1)
+        val top = a.bottom.coerceIn(0, bitmap.height - 1)
+        val bottom = b.top.coerceIn(0, bitmap.height - 1)
+        if (bottom <= top || right <= left) return false
+        val backgroundA = getDominantBackgroundColor(bitmap, a)
+        val backgroundB = getDominantBackgroundColor(bitmap, b)
+        fun contrasts(color: Int, bg: Int): Boolean {
+            val dr = android.graphics.Color.red(color) - android.graphics.Color.red(bg)
+            val dg = android.graphics.Color.green(color) - android.graphics.Color.green(bg)
+            val db = android.graphics.Color.blue(color) - android.graphics.Color.blue(bg)
+            return dr * dr + dg * dg + db * db > 3 * 70 * 70
         }
-
-        return merged
+        for (y in top until bottom step maxOf(1, (bottom - top) / 16)) {
+            var contrasting = 0
+            repeat(12) { sample ->
+                val color = bitmap.getPixel(left + (right - left) * sample / 11, y)
+                if (contrasts(color, backgroundA) && contrasts(color, backgroundB)) contrasting++
+            }
+            if (contrasting >= 10) return true
+        }
+        return false
     }
 
     private fun getDominantBackgroundColor(bitmap: Bitmap, rect: Rect): Int {
@@ -556,11 +540,11 @@ class TranslationEngine(private val context: Context) {
             val color = bitmap.getPixel(x, y)
             counts[color] = (counts[color] ?: 0) + 1
         }
-        for (x in left..right) {
+        for (x in left..right step maxOf(1, (right - left) / 64)) {
             sample(x, top)
             sample(x, bottom)
         }
-        for (y in (top + 1) until bottom) {
+        for (y in (top + 1) until bottom step maxOf(1, (bottom - top) / 64)) {
             sample(left, y)
             sample(right, y)
         }
@@ -596,8 +580,8 @@ class TranslationEngine(private val context: Context) {
             return kotlin.math.sqrt((dr * dr + dg * dg + db * db).toDouble())
         }
         val bg = quantize(backgroundColor)
-        for (y in (top + insetY)..(bottom - insetY).coerceAtLeast(top + insetY)) {
-            for (x in (left + insetX)..(right - insetX).coerceAtLeast(left + insetX)) {
+        for (y in (top + insetY)..(bottom - insetY).coerceAtLeast(top + insetY) step maxOf(1, (bottom - top) / 40)) {
+            for (x in (left + insetX)..(right - insetX).coerceAtLeast(left + insetX) step maxOf(1, (right - left) / 40)) {
                 val color = quantize(bitmap.getPixel(x, y))
                 if (distance(color, bg) < 56.0) continue
                 counts[color] = (counts[color] ?: 0) + 1
@@ -633,13 +617,13 @@ class TranslationEngine(private val context: Context) {
 
 // ISSUE-011 FIX: Bridge ML Kit's callback-based APIs into suspend functions.
 internal suspend fun <T> Task<T>.await(): T = suspendCancellableCoroutine { cont ->
-    addOnSuccessListener { result ->
-        if (cont.isActive) cont.resume(result)
-    }
-    addOnFailureListener { e ->
-        if (cont.isActive) cont.resumeWithException(e)
-    }
-    addOnCanceledListener {
-        if (cont.isActive) cont.cancel()
+    addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { task ->
+        if (cont.isActive) {
+            when {
+                task.isCanceled -> cont.cancel()
+                task.isSuccessful -> cont.resume(task.result)
+                else -> cont.resumeWithException(task.exception ?: IllegalStateException("ML Kit task failed"))
+            }
+        }
     }
 }

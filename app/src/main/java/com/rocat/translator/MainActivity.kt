@@ -214,22 +214,28 @@ class MainActivity : AppCompatActivity() {
         val spinner = findViewById<AutoCompleteTextView>(R.id.spinnerSourceLanguage)
         val sourceCodes = listOf("auto", "ja", "ko", "zh", "hi", "en", "id", "mr", "ne")
         val sourceDisplayNames = sourceCodes.map { if (it == "auto") i18n.get("auto_detect") else java.util.Locale(it).displayLanguage }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, sourceDisplayNames)
+        val adapter = LanguageChoiceAdapter(this, sourceDisplayNames)
         spinner.setAdapter(adapter)
         val idx = sourceCodes.indexOf(config.sourceLanguage)
         spinner.setText(if (idx >= 0) sourceDisplayNames[idx] else sourceDisplayNames[0], false)
-        spinner.setOnItemClickListener { _, _, position, _ -> config.sourceLanguage = sourceCodes[position] }
+        spinner.setOnItemClickListener { parent, _, position, _ ->
+            val selected = sourceDisplayNames.indexOf(parent.getItemAtPosition(position).toString())
+            if (selected >= 0) config.sourceLanguage = sourceCodes[selected]
+        }
     }
 
     private fun setupTargetLanguageSpinner() {
         val spinner = findViewById<AutoCompleteTextView>(R.id.spinnerTargetLanguage)
         val codes = com.google.mlkit.nl.translate.TranslateLanguage.getAllLanguages()
         val names = codes.map { java.util.Locale(it).displayLanguage }
-        val adapter = ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, names)
+        val adapter = LanguageChoiceAdapter(this, names)
         spinner.setAdapter(adapter)
         val idx = codes.indexOf(config.targetLanguage)
         spinner.setText(if (idx >= 0) names[idx] else i18n.get("indonesian"), false)
-        spinner.setOnItemClickListener { _, _, position, _ -> config.targetLanguage = codes[position] }
+        spinner.setOnItemClickListener { parent, _, position, _ ->
+            val selected = names.indexOf(parent.getItemAtPosition(position).toString())
+            if (selected >= 0) config.targetLanguage = codes[selected]
+        }
     }
 
     // ==================== ONLINE MODE ====================
