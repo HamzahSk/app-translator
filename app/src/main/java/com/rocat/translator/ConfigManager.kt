@@ -3,8 +3,18 @@ package com.rocat.translator
 import android.content.Context
 import android.content.SharedPreferences
 
-class ConfigManager(context: Context) {
+class ConfigManager(private val context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("ScreenTranslatorPrefs", Context.MODE_PRIVATE)
+
+    private val secretStore = SecretStore(context, prefs)
+
+    init {
+        if (prefs.contains("apiModel")) {
+            val key = "apiModel_$apiProvider"
+            if (!prefs.contains(key)) prefs.edit().putString(key, prefs.getString("apiModel", "")).apply()
+            prefs.edit().remove("apiModel").apply()
+        }
+    }
 
     var floatingBallSizeDp: Int
         get() = prefs.getInt("floatingBallSizeDp", 35)
@@ -25,7 +35,7 @@ class ConfigManager(context: Context) {
         set(value) = prefs.edit().putString("targetLanguage", value).apply()
 
     var sourceLanguage: String
-        get() = prefs.getString("sourceLanguage", "auto") ?: "auto"
+        get() = prefs.getString("sourceLanguage", DEFAULT_SOURCE_LANGUAGE) ?: DEFAULT_SOURCE_LANGUAGE
         set(value) = prefs.edit().putString("sourceLanguage", value).apply()
 
     var appLanguage: String
@@ -46,7 +56,7 @@ class ConfigManager(context: Context) {
 
     // Bubble corner radius in dp
     var bubbleCornerRadius: Int
-        get() = prefs.getInt("bubbleCornerRadius", 12)
+        get() = prefs.getInt("bubbleCornerRadius", 18)
         set(value) = prefs.edit().putInt("bubbleCornerRadius", value).apply()
 
     // Translated text size in sp
@@ -85,12 +95,12 @@ class ConfigManager(context: Context) {
 
     // Bubble background color as ARGB hex string (without alpha)
     var bubbleBgColor: String
-        get() = prefs.getString("bubbleBgColor", "#FFFFFF") ?: "#FFFFFF"
+        get() = prefs.getString("bubbleBgColor", null) ?: if (overlayDark(context)) "#162233" else "#F4F8F4"
         set(value) = prefs.edit().putString("bubbleBgColor", value).apply()
 
     // Bubble text color as ARGB hex string
     var bubbleTextColor: String
-        get() = prefs.getString("bubbleTextColor", "#000000") ?: "#000000"
+        get() = prefs.getString("bubbleTextColor", null) ?: if (overlayDark(context)) "#E6EEF8" else "#1B2B20"
         set(value) = prefs.edit().putString("bubbleTextColor", value).apply()
 
     var autoDetectTextColor: Boolean
@@ -134,10 +144,30 @@ class ConfigManager(context: Context) {
         set(value) = prefs.edit().putString("apiBaseUrl", value).apply()
 
     var apiKey: String
-        get() = prefs.getString("apiKey", "") ?: ""
-        set(value) = prefs.edit().putString("apiKey", value).apply()
+        get() = secretStore.read()
+        set(value) = secretStore.write(value)
 
     var apiModel: String
-        get() = prefs.getString("apiModel", "gpt-4o-mini") ?: "gpt-4o-mini"
-        set(value) = prefs.edit().putString("apiModel", value).apply()
+        get() = prefs.getString("apiModel_$apiProvider", null) ?: if (apiProvider == "gemini") "gemini-2.5-flash" else "gpt-4o-mini"
+        set(value) = prefs.edit().putString("apiModel_$apiProvider", value).apply()
+
+    var translationStyle: String
+        get() = prefs.getString("translationStyle", "comic") ?: "comic"
+        set(value) = prefs.edit().putString("translationStyle", value).apply()
+
+    var customInstruction: String
+        get() = prefs.getString("customInstruction", "") ?: ""
+        set(value) = prefs.edit().putString("customInstruction", value).apply()
+
+    var completionFormat: String
+        get() = prefs.getString("completionFormat", "auto") ?: "auto"
+        set(value) = prefs.edit().putString("completionFormat", value).apply()
+
+    var apiEndpoint: String
+        get() = prefs.getString("apiEndpoint", "") ?: ""
+        set(value) = prefs.edit().putString("apiEndpoint", value).apply()
+
+    var temperature: Float
+        get() = prefs.getFloat("temperature", .3f)
+        set(value) = prefs.edit().putFloat("temperature", value.coerceIn(0f, 2f)).apply()
 }

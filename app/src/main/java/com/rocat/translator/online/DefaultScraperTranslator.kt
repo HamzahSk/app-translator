@@ -1,6 +1,8 @@
 package com.rocat.translator.online
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -8,6 +10,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.UUID
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class DefaultScraperTranslator(private val client: OkHttpClient = OkHttpClient()) {
     private val host = "https://android.chat.openai.com"
@@ -39,7 +43,7 @@ class DefaultScraperTranslator(private val client: OkHttpClient = OkHttpClient()
             val request = Request.Builder().url("$host/backend-anon/f/conversation").post(body.toString().toRequestBody(jsonType))
                 .headers(commonHeaders("/backend-anon/f/conversation")).addHeader("Accept", "text/event-stream")
                 .addHeader("Cookie", cookie).build()
-            client.newCall(request).execute().use { response ->
+            request(request) { response ->
                 check(response.isSuccessful) { "Conversation failed: ${response.code}" }
                 var text = ""
                 response.body?.charStream()?.forEachLine { line ->
@@ -62,19 +66,37 @@ class DefaultScraperTranslator(private val client: OkHttpClient = OkHttpClient()
                 }
                 cleanSpecialTags(text).takeIf { it.isNotBlank() }
             }
-        }.getOrNull()
+        }.getOrElse { if (it is CancellationException) throw it else null }
     }
 
-    private fun ensureSession() {
+    private suspend fun ensureSession() {
         if (cookie.isNotBlank()) return
         val request = Request.Builder().url("$host/backend-anon/sentinel/chat-requirements").post("{}".toRequestBody(jsonType))
             .headers(commonHeaders("/backend-anon/sentinel/chat-requirements")).build()
-        client.newCall(request).execute().use { response ->
+        request(request) { response ->
             check(response.isSuccessful) { "Session failed: ${response.code}" }
             cookie = response.headers.values("Set-Cookie").map { it.substringBefore(';') }.joinToString("; ")
             val token = response.body?.string()?.let { runCatching { JSONObject(it).optString("token") }.getOrNull() }.orEmpty()
             if (cookie.none { false } && token.isNotBlank()) cookie = "oai-sc=0$token"
         }
+    }
+
+    private suspend fun <T> request(request: Request, consume: (okhttp3.Response) -> T): T = suspendCancellableCoroutine { continuation ->
+        val call = client.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                if (continuation.isActive) continuation.resumeWithException(e)
+            }
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                try {
+                    val result = response.use(consume)
+                    if (continuation.isActive) continuation.resume(result)
+                } catch (e: Exception) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                }
+            }
+        })
     }
 
     private fun commonHeaders(path: String) = okhttp3.Headers.Builder().add("User-Agent", "ChatGPT/1.2026.181 (Android 16; Neo/1.0; build 2222222)")

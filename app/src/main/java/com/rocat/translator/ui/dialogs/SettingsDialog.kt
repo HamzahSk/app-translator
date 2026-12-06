@@ -40,6 +40,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         super.onCreate(savedInstanceState)
         setTitle(i18n.get("settings_title"))
         setContentView(LayoutInflater.from(context).inflate(R.layout.dialog_settings, null))
+        localizeViews(findViewById(R.id.settingsDialogRoot))
         applyThemeBackground()
         findViewById<ImageButton>(R.id.btnSettingsClose).apply {
             contentDescription = i18n.get("close")
@@ -147,7 +148,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
                 labels[
                     when (config.appLanguage) {
                         "en" -> 1
-                        "in" -> 2
+                        "in", "id" -> 2
                         else -> 0
                     },
                 ],
@@ -156,6 +157,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             setOnItemClickListener { _, _, position, _ ->
                 config.appLanguage = listOf("system", "en", "in")[position]
                 Toast.makeText(context, i18n.get("language_updated"), Toast.LENGTH_SHORT).show()
+                dismiss()
             }
         }
         bindSlider(
@@ -192,6 +194,12 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         border.text = i18n.get("show_bubble_border")
         border.isChecked = config.bubbleBorderEnabled
         border.setOnCheckedChangeListener { _, v -> config.bubbleBorderEnabled = v }
+    }
+
+    private fun localizeViews(view: View) {
+        if (view is TextInputLayout && view.tag is String) view.hint = i18n.get(view.tag as String)
+        if (view is TextView && view.tag is String) view.text = i18n.get(view.tag as String)
+        if (view is ViewGroup) for (index in 0 until view.childCount) localizeViews(view.getChildAt(index))
     }
 
     private fun applyThemeBackground() {

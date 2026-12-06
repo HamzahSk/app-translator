@@ -2,14 +2,25 @@
 <resources>
     <!-- Base application theme for Dark mode -->
     <style name="Theme.ScreenTranslator" parent="Theme.Material3.Dark.NoActionBar">
-        <item name="colorPrimary">#4DB6AC</item>
-        <item name="colorOnPrimary">#003731</item>
-        <item name="colorPrimaryContainer">#005047</item>
-        <item name="colorOnPrimaryContainer">#B2DFDB</item>
-        <item name="colorSecondary">#4FC3F7</item>
-        <item name="colorOnSecondary">#003547</item>
-        <item name="colorSecondaryContainer">#004B65</item>
-        <item name="colorOnSecondaryContainer">#B3E5FC</item>
-        <item name="android:statusBarColor">?attr/colorPrimary</item>
+        <item name="colorPrimary">#64B5F6</item>
+        <item name="colorOnPrimary">#0D141F</item>
+        <item name="colorPrimaryContainer">#1D2C42</item>
+        <item name="colorOnPrimaryContainer">#E6EEF8</item>
+        <item name="colorSecondary">#64B5F6</item>
+        <item name="colorOnSecondary">#0D141F</item>
+        <item name="colorSecondaryContainer">#1D2C42</item>
+        <item name="colorOnSecondaryContainer">#E6EEF8</item>
+        <item name="android:colorBackground">#0D141F</item>
+        <item name="android:windowBackground">#0D141F</item>
+        <item name="colorSurface">#162233</item>
+        <item name="colorOnSurface">#E6EEF8</item>
+        <item name="colorOnSurfaceVariant">#B7C7DA</item>
+        <item name="colorOutline">#7C94AE</item>
+        <item name="colorOutlineVariant">#283B54</item>
+        <item name="android:statusBarColor">#0D141F</item>
+        <item name="android:navigationBarColor">#0D141F</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="shapeAppearanceSmallComponent">@style/Shape.ScreenTranslator</item>
+        <item name="shapeAppearanceMediumComponent">@style/Shape.ScreenTranslator</item>
     </style>
 </resources>

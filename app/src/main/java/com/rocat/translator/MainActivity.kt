@@ -2,8 +2,6 @@ package com.rocat.translator
 
 import android.Manifest
 import android.app.Activity
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,7 +12,6 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
-import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
@@ -24,8 +21,8 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
@@ -78,6 +75,8 @@ class MainActivity : AppCompatActivity() {
         "hi" to "Devanagari",
         "en" to "Latin/English",
     )
+
+    private val moduleListeners = mutableSetOf<com.google.android.gms.common.moduleinstall.InstallStatusListener>()
 
     private val statusViews = mutableMapOf<String, TextView>()
     private lateinit var btnOverlay: MaterialButton
@@ -134,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         btnAccessibility = findViewById(R.id.btnAccessibilityPermission)
         btnNotification = findViewById(R.id.btnNotificationPermission)
         fabStart = findViewById(R.id.fabStartService)
-        fabStart.backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.rgb(0, 137, 123))
+        localizeViews(findViewById(android.R.id.content))
 
         setupThemeToggle()
         setupSourceLanguageSpinner()
@@ -158,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionStatuses()
         syncServiceState()
+        if (statusViews.isNotEmpty()) checkModelStatuses()
 
         val filter = android.content.IntentFilter("com.rocat.translator.SERVICE_STOPPED")
         ContextCompat.registerReceiver(
@@ -212,15 +212,8 @@ class MainActivity : AppCompatActivity() {
     // ==================== LANGUAGE ====================
     private fun setupSourceLanguageSpinner() {
         val spinner = findViewById<AutoCompleteTextView>(R.id.spinnerSourceLanguage)
-        val sourceCodes = listOf("auto", "ja", "ko", "zh", "hi", "en")
-        val sourceDisplayNames = listOf(
-            i18n.get("auto_detect"),
-            i18n.get("japanese"),
-            i18n.get("korean"),
-            i18n.get("chinese"),
-            i18n.get("devanagari"),
-            i18n.get("latin_english"),
-        )
+        val sourceCodes = listOf("auto", "ja", "ko", "zh", "hi", "en", "id", "mr", "ne")
+        val sourceDisplayNames = sourceCodes.map { if (it == "auto") i18n.get("auto_detect") else java.util.Locale(it).displayLanguage }
         val adapter = ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, sourceDisplayNames)
         spinner.setAdapter(adapter)
         val idx = sourceCodes.indexOf(config.sourceLanguage)
@@ -247,7 +240,7 @@ class MainActivity : AppCompatActivity() {
         fun applyMode(mode: String) {
             val offline = mode == "offline"
             onlineConfig.visibility = if (offline) View.GONE else View.VISIBLE
-            modelsCard.visibility = if (offline) View.VISIBLE else View.GONE
+            modelsCard.visibility = View.VISIBLE
             findViewById<TextView>(R.id.tvOnlineHint).text = if (offline) {
                 i18n.get("offline_uses")
             } else {
@@ -293,20 +286,90 @@ class MainActivity : AppCompatActivity() {
                 2 -> "default"
                 else -> "openai"
             }
+            updateModelSuggestions()
+            findViewById<AutoCompleteTextView>(R.id.editApiModel).setText(config.apiModel, false)
             updateOnlineHint()
             applyProviderVisibility()
         }
 
+        setupAdvancedOnline()
         bindOnlineTextField(R.id.editApiKey) { config.apiKey = it }
         bindOnlineTextField(R.id.editApiBaseUrl) { config.apiBaseUrl = it }
         bindOnlineTextField(R.id.editApiModel) { config.apiModel = it }
+        updateModelSuggestions()
 
         updateOnlineHint()
         applyProviderVisibility()
     }
 
+    private fun setupAdvancedOnline() {
+        val container = findViewById<LinearLayout>(R.id.layoutOnlineConfig)
+        fun dropdown(key: String, keys: List<String>, values: List<String>, initial: String, save: (String) -> Unit) {
+            val layout = com.google.android.material.textfield.TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedExposedDropdownMenuStyle)
+            layout.hint = i18n.get(key)
+            val input = com.google.android.material.textfield.MaterialAutoCompleteTextView(layout.context)
+            input.inputType = android.text.InputType.TYPE_NULL
+            val labels = keys.map { i18n.get(it) }
+            input.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, labels))
+            input.setText(labels[values.indexOf(initial).coerceAtLeast(0)], false)
+            input.setOnItemClickListener { _, _, index, _ -> save(values[index]) }
+            layout.addView(input)
+            container.addView(layout)
+        }
+        dropdown(
+            "translation_style",
+            listOf("style_natural", "style_comic", "style_literal", "style_custom"),
+            listOf("natural", "comic", "literal", "custom"),
+            config.translationStyle,
+        ) { config.translationStyle = it }
+        fun input(key: String, initial: String, multiline: Boolean = false, save: (String) -> Unit) {
+            val layout = com.google.android.material.textfield.TextInputLayout(this)
+            layout.hint = i18n.get(key)
+            val edit = TextInputEditText(layout.context)
+            edit.setText(initial)
+            edit.isSingleLine = !multiline
+            edit.doAfterTextChanged { save(it.toString()) }
+            layout.addView(edit)
+            container.addView(layout)
+        }
+        input("custom_instruction", config.customInstruction, true) { config.customInstruction = it }
+        dropdown(
+            "completion_format",
+            listOf("format_auto", "format_chat", "format_gemini"),
+            listOf("auto", "chat", "gemini"),
+            config.completionFormat,
+        ) { config.completionFormat = it }
+        input("custom_endpoint", config.apiEndpoint) { config.apiEndpoint = it.trim() }
+        val advanced = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        container.addView(
+            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = i18n.get("advanced_settings")
+                setOnClickListener { advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+            },
+        )
+        val temperatureLabel = TextView(this)
+        temperatureLabel.text = String.format(i18n.get("temperature"), config.temperature)
+        advanced.addView(temperatureLabel)
+        advanced.addView(
+            com.google.android.material.slider.Slider(this).apply {
+                valueFrom = 0f
+                valueTo = 2f
+                value = config.temperature
+                addOnChangeListener { _, value, _ ->
+                    config.temperature = value
+                    temperatureLabel.text = String.format(i18n.get("temperature"), value)
+                }
+            },
+        )
+        advanced.addView(TextView(this).apply { text = i18n.get("batch_hint") })
+        container.addView(advanced)
+    }
+
     private fun bindOnlineTextField(viewId: Int, save: (String) -> Unit) {
-        val edit = findViewById<TextInputEditText>(viewId)
+        val edit = findViewById<android.widget.EditText>(viewId)
         edit.setText(
             when (viewId) {
                 R.id.editApiKey -> config.apiKey
@@ -319,6 +382,14 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
         })
+    }
+
+    private fun updateModelSuggestions() {
+        val models = if (config.apiProvider == "gemini") listOf("gemini-2.5-flash", "gemini-2.5-pro") else listOf("gpt-4o-mini", "gpt-4o")
+        findViewById<AutoCompleteTextView>(R.id.editApiModel).apply {
+            setAdapter(ArrayAdapter(this@MainActivity, android.R.layout.simple_dropdown_item_1line, models))
+            threshold = 0
+        }
     }
 
     private fun updateOnlineHint() {
@@ -343,132 +414,242 @@ class MainActivity : AppCompatActivity() {
         settingsItem.setIcon(android.R.drawable.ic_menu_preferences)
         settingsItem.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
         settingsItem.setOnMenuItemClickListener {
-            SettingsDialog(this, config).show()
+            val previousLanguage = config.appLanguage
+            SettingsDialog(this, config).apply {
+                setOnDismissListener { if (previousLanguage != config.appLanguage) recreate() }
+            }.show()
             true
         }
     }
 
     // ==================== AI MODELS ====================
-    private fun setupAIModelsManager() {
-        val container = findViewById<LinearLayout>(R.id.layoutModelsContainer)
-        val btnDownloadAll = findViewById<MaterialButton>(R.id.btnDownloadAll)
+    private val modelActions = mutableMapOf<String, MaterialButton>()
+    private val installedModels = mutableSetOf<String>()
+    private var modelRevision = 0
+    private val busyModels = mutableSetOf<String>()
+    private val modelManager get() = RemoteModelManager.getInstance()
 
-        for (code in langNames.keys) {
-            val name = i18n.get("lang_$code", langNames[code]!!)
+    private fun setupAIModelsManager() {
+        findViewById<LinearLayout>(R.id.layoutModelsContainer).addView(TextView(this).apply { text = i18n.get("package_manager_summary") })
+        findViewById<MaterialButton>(R.id.btnDownloadAll).apply {
+            text = i18n.get("manage_packages")
+            setOnClickListener { showModelManager() }
+        }
+    }
+
+    private fun showModelManager() {
+        statusViews.clear()
+        modelActions.clear()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (20 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, padding)
+        }
+        val scroll = android.widget.ScrollView(this).apply { addView(container) }
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+            .setTitle(i18n.get("manage_packages"))
+            .setView(scroll)
+            .setPositiveButton(i18n.get("close"), null)
+            .create()
+        dialog.setOnDismissListener {
+            val client = com.google.android.gms.common.moduleinstall.ModuleInstall.getClient(this)
+            moduleListeners.forEach { client.unregisterListener(it) }
+            moduleListeners.clear()
+        }
+        dialog.show()
+        fun heading(key: String) {
+            container.addView(
+                TextView(this).apply {
+                    text = i18n.get(key)
+                    setPadding(0, 24, 0, 12)
+                    textSize = 16f
+                },
+            )
+        }
+        heading("ocr_modules")
+        container.addView(TextView(this).apply { text = i18n.get("ocr_modules_hint") })
+        for ((code, recognizer) in recognizers) {
+            val button = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+            fun refresh() {
+                com.google.android.gms.common.moduleinstall.ModuleInstall.getClient(this)
+                    .areModulesAvailable(recognizer).addOnSuccessListener { result ->
+                        if (isDestroyed) return@addOnSuccessListener
+                        button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get(if (result.areModulesAvailable()) "installed" else "download") }"
+                        button.isEnabled = !result.areModulesAvailable()
+                    }.addOnFailureListener {
+                        if (isDestroyed) return@addOnFailureListener
+                        button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get("failed")}"
+                        button.isEnabled = true
+                    }
+            }
+            button.setOnClickListener {
+                button.isEnabled = false
+                button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get("downloading")}"
+                val client = com.google.android.gms.common.moduleinstall.ModuleInstall.getClient(this)
+                lateinit var listener: com.google.android.gms.common.moduleinstall.InstallStatusListener
+                listener = com.google.android.gms.common.moduleinstall.InstallStatusListener { update ->
+                    if (!isDestroyed) {
+                        when (update.installState) {
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_COMPLETED -> refresh()
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_FAILED,
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_CANCELED,
+                            -> {
+                                button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get("failed")}"
+                                button.isEnabled = true
+                            }
+                        }
+                    }
+                    if (update.installState in listOf(
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_COMPLETED,
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_FAILED,
+                            com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState.STATE_CANCELED,
+                        )
+                    ) {
+                        client.unregisterListener(listener)
+                        moduleListeners.remove(listener)
+                    }
+                }
+                moduleListeners.add(listener)
+                val request = com.google.android.gms.common.moduleinstall.ModuleInstallRequest.newBuilder().addApi(recognizer).setListener(listener).build()
+                client.installModules(request)
+                    .addOnSuccessListener { result ->
+                        if (isDestroyed) return@addOnSuccessListener
+                        if (result.areModulesAlreadyInstalled()) {
+                            client.unregisterListener(listener)
+                            moduleListeners.remove(listener)
+                            refresh()
+                        }
+                    }
+                    .addOnFailureListener {
+                        if (isDestroyed) return@addOnFailureListener
+                        client.unregisterListener(listener)
+                        moduleListeners.remove(listener)
+                        button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get("failed")}"
+                        button.isEnabled = true
+                    }
+            }
+            container.addView(button)
+            refresh()
+        }
+        heading("translation_packages")
+        container.addView(TextView(this).apply { text = i18n.get("translation_packages_hint") })
+        val search = TextInputEditText(this).apply {
+            hint = i18n.get("search_languages")
+            isSingleLine = true
+        }
+        container.addView(search)
+        val rows = mutableMapOf<String, View>()
+        val codes = TranslateLanguage.getAllLanguages().sortedBy { java.util.Locale(it).displayLanguage }
+        for (code in codes) {
             val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                orientation = LinearLayout.VERTICAL
                 setPadding(0, 12, 0, 12)
             }
-            val tvName = TextView(this).apply {
-                text = name
-                textSize = 15f
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            val title = TextView(this).apply {
+                text = java.util.Locale(code).displayLanguage
+                textSize = 16f
             }
-            val tvStatus = TextView(this).apply {
-                text = i18n.get("checking")
-                textSize = 13f
-                gravity = Gravity.END
+            val status = TextView(this).apply { text = i18n.get("checking") }
+            val action = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = i18n.get("download")
+                isEnabled = false
             }
-            row.addView(tvName)
-            row.addView(tvStatus)
-            statusViews[code] = tvStatus
+            statusViews[code] = status
+            modelActions[code] = action
+            if (code in busyModels) status.text = i18n.get("downloading")
+            action.setOnClickListener {
+                if (code in installedModels) {
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(this)
+                        .setTitle(i18n.get("delete_package"))
+                        .setMessage(String.format(i18n.get("delete_package_confirm"), title.text))
+                        .setNegativeButton(i18n.get("cancel"), null)
+                        .setPositiveButton(i18n.get("delete")) { _, _ -> changeModel(code, delete = true) }.show()
+                } else {
+                    changeModel(code, delete = false)
+                }
+            }
+            row.addView(title)
+            row.addView(status)
+            row.addView(action)
             container.addView(row)
+            rows[code] = row
         }
-
-        btnDownloadAll.setOnClickListener { downloadAllMissingModels() }
+        search.doAfterTextChanged { value ->
+            rows.forEach { (code, row) ->
+                row.visibility = if (java.util.Locale(code).displayLanguage.contains(value.toString(), true) || code.contains(value.toString(), true)) View.VISIBLE else View.GONE
+            }
+        }
+        container.addView(
+            MaterialButton(this).apply {
+                text = i18n.get("refresh_packages")
+                setOnClickListener { checkModelStatuses() }
+            },
+        )
         checkModelStatuses()
     }
 
-    private val translateModelCodes = mapOf(
-        "ja" to TranslateLanguage.JAPANESE,
-        "ko" to TranslateLanguage.KOREAN,
-        "zh" to TranslateLanguage.CHINESE,
-        "hi" to TranslateLanguage.HINDI,
-        "en" to TranslateLanguage.ENGLISH,
-    )
-
     private fun checkModelStatuses() {
-        val modelManager = RemoteModelManager.getInstance()
+        val revision = modelRevision
         modelManager.getDownloadedModels(TranslateRemoteModel::class.java).addOnSuccessListener { models ->
-            val downloadedTags = models.map { it.language }
-
-            for ((code, langTag) in translateModelCodes) {
-                val isInstalled = downloadedTags.contains(langTag)
-                config.setModelInstalled(code, isInstalled)
-                updateModelStatusUI(code, isInstalled)
+            if (isDestroyed) return@addOnSuccessListener
+            if (revision != modelRevision) {
+                checkModelStatuses()
+                return@addOnSuccessListener
             }
+            installedModels.clear()
+            installedModels.addAll(models.map { it.language })
+            statusViews.keys.filter { it !in busyModels }.forEach { updateModelStatusUI(it) }
         }.addOnFailureListener {
-            for (code in translateModelCodes.keys) {
-                config.setModelInstalled(code, false)
-                statusViews[code]?.text = i18n.get("error")
+            if (isDestroyed || revision != modelRevision) return@addOnFailureListener
+            statusViews.keys.filter { it !in busyModels }.forEach { code ->
+                statusViews[code]?.text = i18n.get("failed")
+                modelActions[code]?.isEnabled = false
             }
         }
     }
 
-    private fun updateModelStatusUI(code: String, installed: Boolean) {
-        statusViews[code]?.text = if (installed) i18n.get("installed") else i18n.get("not_installed")
-        statusViews[code]?.setTextColor(
-            if (installed) {
-                ContextCompat.getColor(this, android.R.color.holo_green_dark)
-            } else {
-                ContextCompat.getColor(this, android.R.color.holo_red_light)
-            },
-        )
+    private fun updateModelStatusUI(code: String) {
+        statusViews[code]?.text = i18n.get(if (code in installedModels) "installed" else "not_installed")
+        modelActions[code]?.apply {
+            text = i18n.get(if (code in installedModels) "delete" else "download")
+            isEnabled = code !in busyModels
+        }
     }
 
-    private fun downloadAllMissingModels() {
-        val modelManager = RemoteModelManager.getInstance()
-        val conditions = DownloadConditions.Builder().build()
-
-        Snackbar.make(fabStart, i18n.get("downloading_models"), Snackbar.LENGTH_LONG).show()
-
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = "ModelDownloadChannel"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(channelId, "Model Downloads", NotificationManager.IMPORTANCE_LOW)
-            notificationManager.createNotificationChannel(channel)
+    private fun changeModel(code: String, delete: Boolean) {
+        if (!busyModels.add(code)) return
+        modelRevision++
+        statusViews[code]?.text = i18n.get(if (delete) "deleting" else "downloading")
+        modelActions[code]?.isEnabled = false
+        val model = TranslateRemoteModel.Builder(code).build()
+        val task = if (delete) modelManager.deleteDownloadedModel(model) else modelManager.download(model, DownloadConditions.Builder().build())
+        task.addOnSuccessListener {
+            busyModels.remove(code)
+            modelRevision++
+            if (isDestroyed) return@addOnSuccessListener
+            if (delete) installedModels.remove(code) else installedModels.add(code)
+            updateModelStatusUI(code)
+        }.addOnFailureListener {
+            busyModels.remove(code)
+            modelRevision++
+            if (isDestroyed) return@addOnFailureListener
+            updateModelStatusUI(code)
+            statusViews[code]?.text = i18n.get("failed")
         }
+    }
 
-        for ((code, langTag) in translateModelCodes) {
-            if (!config.isModelInstalled(code)) {
-                val langDisplay = i18n.get("lang_$code", langNames[code]!!)
-                statusViews[code]?.text = i18n.get("downloading")
-                statusViews[code]?.setTextColor(ContextCompat.getColor(this, android.R.color.holo_orange_dark))
+    override fun onDestroy() {
+        val client = com.google.android.gms.common.moduleinstall.ModuleInstall.getClient(this)
+        moduleListeners.forEach { client.unregisterListener(it) }
+        moduleListeners.clear()
+        recognizers.values.forEach { it.close() }
+        super.onDestroy()
+    }
 
-                val notificationId = 200 + code.hashCode()
-                val notificationBuilder = NotificationCompat.Builder(this, channelId)
-                    .setSmallIcon(android.R.drawable.stat_sys_download)
-                    .setContentTitle(i18n.get("downloading_model", "Downloading %s Translation Model").format(langDisplay))
-                    .setProgress(0, 0, true)
-                    .setOngoing(true)
-
-                notificationManager.notify(notificationId, notificationBuilder.build())
-
-                val model = TranslateRemoteModel.Builder(langTag).build()
-                modelManager.download(model, conditions)
-                    .addOnSuccessListener {
-                        config.setModelInstalled(code, true)
-                        updateModelStatusUI(code, true)
-
-                        notificationBuilder.setContentText(i18n.get("download_complete"))
-                            .setProgress(0, 0, false)
-                            .setOngoing(false)
-                            .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                        notificationManager.notify(notificationId, notificationBuilder.build())
-                    }
-                    .addOnFailureListener {
-                        statusViews[code]?.text = i18n.get("failed")
-                        statusViews[code]?.setTextColor(ContextCompat.getColor(this, android.R.color.holo_red_dark))
-
-                        notificationBuilder.setContentText(i18n.get("download_failed"))
-                            .setProgress(0, 0, false)
-                            .setOngoing(false)
-                            .setSmallIcon(android.R.drawable.stat_notify_error)
-                        notificationManager.notify(notificationId, notificationBuilder.build())
-                    }
-            }
-        }
+    private fun localizeViews(view: View) {
+        if (view is com.google.android.material.textfield.TextInputLayout && view.tag is String) view.hint = i18n.get(view.tag as String)
+        if (view is TextView && view.tag is String) view.text = i18n.get(view.tag as String)
+        if (view is android.view.ViewGroup) for (index in 0 until view.childCount) localizeViews(view.getChildAt(index))
     }
 
     // ==================== PERMISSIONS ====================
@@ -537,7 +718,7 @@ class MainActivity : AppCompatActivity() {
             }
             StartState.RUNNING -> {
                 fabStart.isEnabled = true
-                fabStart.text = i18n.get("service_running")
+                fabStart.text = i18n.get("stop_service")
                 fabStart.setIconResource(android.R.drawable.ic_media_pause)
             }
         }

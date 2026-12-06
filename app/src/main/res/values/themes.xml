@@ -2,18 +2,26 @@
 <resources>
     <!-- Base application theme -->
     <style name="Theme.ScreenTranslator" parent="Theme.Material3.Light.NoActionBar">
-        <!-- Primary brand color. -->
-        <item name="colorPrimary">#00897B</item>
+        <item name="colorPrimary">#4A7C59</item>
         <item name="colorOnPrimary">#FFFFFF</item>
-        <item name="colorPrimaryContainer">#B2DFDB</item>
-        <item name="colorOnPrimaryContainer">#00332F</item>
-        <!-- Secondary brand color. -->
-        <item name="colorSecondary">#0288D1</item>
+        <item name="colorPrimaryContainer">#E6EFE8</item>
+        <item name="colorOnPrimaryContainer">#1B2B20</item>
+        <item name="colorSecondary">#3B6E4C</item>
         <item name="colorOnSecondary">#FFFFFF</item>
-        <item name="colorSecondaryContainer">#B3E5FC</item>
-        <item name="colorOnSecondaryContainer">#003044</item>
-        <!-- Status bar color. -->
-        <item name="android:statusBarColor">?attr/colorPrimary</item>
+        <item name="colorSecondaryContainer">#E6EFE8</item>
+        <item name="colorOnSecondaryContainer">#1B2B20</item>
+        <item name="android:colorBackground">#F4F8F4</item>
+        <item name="android:windowBackground">#F4F8F4</item>
+        <item name="colorSurface">#FFFFFF</item>
+        <item name="colorOnSurface">#1B2B20</item>
+        <item name="colorOnSurfaceVariant">#49634F</item>
+        <item name="colorOutline">#708B74</item>
+        <item name="colorOutlineVariant">#C8DEC9</item>
+        <item name="android:statusBarColor">#F4F8F4</item>
+        <item name="android:navigationBarColor">#F4F8F4</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="shapeAppearanceSmallComponent">@style/Shape.ScreenTranslator</item>
+        <item name="shapeAppearanceMediumComponent">@style/Shape.ScreenTranslator</item>
     </style>
 
     <!-- Splash screen: fullscreen, black background, no status bar -->
@@ -22,5 +30,8 @@
         <item name="android:windowBackground">@android:color/black</item>
         <item name="android:statusBarColor">@android:color/black</item>
         <item name="android:navigationBarColor">@android:color/black</item>
+    </style>
+    <style name="Shape.ScreenTranslator" parent="ShapeAppearance.Material3.MediumComponent">
+        <item name="cornerSize">20dp</item>
     </style>
 </resources>

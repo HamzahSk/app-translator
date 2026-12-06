@@ -1,5 +1,6 @@
 package com.rocat.translator.online
 
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
@@ -21,7 +22,10 @@ object AiApiClient {
             else -> DEFAULT_OPENAI_BASE_URL
         }
 
+        require(baseUrl.toHttpUrl().isHttps) { "API base URL must use HTTPS" }
         val client = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
@@ -36,16 +40,12 @@ object AiApiClient {
                         }
                     }
                     AiProvider.GEMINI -> {
-                        // Gemini expects the key as a query parameter
-                        if (apiKey.isNotBlank()) {
-                            val url = original.url.newBuilder()
-                                .addQueryParameter("key", apiKey)
-                                .build()
-                            builder.url(url)
-                        }
+                        if (apiKey.isNotBlank()) builder.header("x-goog-api-key", apiKey)
                     }
                     AiProvider.DEFAULT -> Unit
                 }
+                require(original.url.isHttps) { "API endpoint must use HTTPS" }
+                require(original.url.host == baseUrl.toHttpUrl().host && original.url.port == baseUrl.toHttpUrl().port) { "Endpoint must use the configured base URL host" }
                 chain.proceed(builder.build())
             }
             .build()

@@ -8,7 +8,7 @@ import java.util.Locale
 /** Lightweight XML string catalog loader with an English fallback. */
 class I18nManager(
     private val context: Context,
-    language: String = Locale.getDefault().language,
+    language: String = ConfigManager(context).appLanguage.takeUnless { it == "system" } ?: Locale.getDefault().language,
 ) {
     private val strings: Map<String, String> = buildMap {
         putAll(loadCatalog("en"))

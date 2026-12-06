@@ -96,6 +96,7 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.mockito:mockito-core:3.12.4")
     implementation("com.google.firebase:firebase-analytics-ktx:22.1.2")
     implementation("com.google.firebase:firebase-crashlytics-ktx:19.2.1")
     implementation("androidx.core:core-ktx:1.12.0")

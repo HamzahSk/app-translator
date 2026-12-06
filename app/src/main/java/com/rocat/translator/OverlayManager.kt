@@ -30,6 +30,8 @@ class OverlayManager(private val context: Context) {
     private val activeViews = CopyOnWriteArrayList<View>()
     private val loadingViews = ConcurrentHashMap<String, View>()
 
+    private val generation = java.util.concurrent.atomic.AtomicLong()
+
     @Volatile private var batchId = 0L
     private var batchView: View? = null
     private val customTypeface: Typeface? by lazy {
@@ -59,7 +61,9 @@ class OverlayManager(private val context: Context) {
     }
 
     fun drawTranslationBatch(bubbles: List<Bubble>) {
+        val expected = generation.get()
         handler.post {
+            if (expected != generation.get() || TranslationControlState.paused) return@post
             val valid = bubbles.filter { !it.bounds.isEmpty }
             if (valid.isEmpty()) return@post
             clearOverlaysInternal()
@@ -255,15 +259,18 @@ class OverlayManager(private val context: Context) {
     }
 
     fun drawLoadingBubble(boundingBox: Rect, key: String) {
+        val expected = generation.get()
         handler.post {
+            if (expected != generation.get() || TranslationControlState.paused) return@post
             if (boundingBox.isEmpty) return@post
             val view = TextView(context).apply {
                 text = "…"
-                setTextColor(Color.WHITE)
+                setTextColor(overlayInk(context))
                 textSize = 18f
                 gravity = Gravity.CENTER
                 background = GradientDrawable().apply {
-                    setColor(Color.argb(150, 80, 80, 80))
+                    setColor(overlaySurface(context))
+                    setStroke(dpToPx(1), overlayAccent(context))
                     cornerRadius = dpToPx(config.bubbleCornerRadius).toFloat()
                 }
             }
@@ -306,6 +313,7 @@ class OverlayManager(private val context: Context) {
     }
 
     fun clearOverlays() {
+        generation.incrementAndGet()
         handler.post {
             clearOverlaysInternal()
         }

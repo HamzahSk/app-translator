@@ -1,0 +1,20 @@
+Codex recovery result: success
+Attempts used: 1/5
+Resume turns: 0
+Session ID: 01a24884-ae4f-71e3-a808-392579133599
+Last status: completed
+
+Final Codex response:
+Perubahan sudah diterapkan:
+
+- Tema Matcha/Midnight Blue, layout dan overlay diselaraskan.
+- Manajer bahasa terpisah untuk OCR dan terjemahan, dengan pencarian, download, status, serta hapus model terjemahan.
+- Auto-Detect, pemetaan bahasa, pembatalan pipeline, dan lifecycle bitmap/ML Kit diperbaiki.
+- Gemini/OpenAI mendukung model custom, prompt, format API, endpoint, temperature, dan validasi batch berdasarkan ID.
+- API key dienkripsi menggunakan Android Keystore; 124 key Inggris–Indonesia tersinkron.
+
+Verifikasi JDK 17: **Spotless lulus, 12 unit test lulus, APK debug berhasil dibangun, lintRelease lulus dengan 0 error dan 76 warning**.
+
+Tampilan aktual, lifecycle perangkat API 24/25–34, serta request provider nyata belum diuji karena tidak ada perangkat/emulator terhubung atau kredensial pengujian.
+
+Rincian: [PENYEMPURNAAN.md](/home/runner/work/app-translator/app-translator/PENYEMPURNAAN.md).

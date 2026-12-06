@@ -24,6 +24,7 @@ data class OpenAiChoice(
 // ---------- Gemini generateContent (POST /v1beta/models/{model}:generateContent) ----------
 data class GeminiRequest(
     val contents: List<GeminiContent>,
+    val generationConfig: GeminiGenerationConfig = GeminiGenerationConfig(),
 )
 
 data class GeminiContent(
@@ -42,3 +43,5 @@ data class GeminiCandidate(
     val content: GeminiContent? = null,
     val finishReason: String? = null,
 )
+
+data class GeminiGenerationConfig(val temperature: Double = 0.3)

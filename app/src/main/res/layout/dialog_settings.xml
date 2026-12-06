@@ -15,7 +15,7 @@
         <com.google.android.material.slider.Slider android:id="@+id/sliderSettingsTextSize" android:layout_width="match_parent" android:layout_height="wrap_content" android:valueFrom="8" android:valueTo="28" android:stepSize="1" />
         <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/settingsAutoTextFit" android:layout_width="match_parent" android:layout_height="wrap_content" />
         <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/settingsAutoTextColor" android:layout_width="match_parent" android:layout_height="wrap_content" />
-        <com.google.android.material.textfield.TextInputLayout android:id="@+id/layoutSettingsTextColor" style="@style/Widget.Material3.TextInputLayout.OutlinedBox" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:hint="Text Color (#RRGGBB)">
+        <com.google.android.material.textfield.TextInputLayout android:id="@+id/layoutSettingsTextColor" style="@style/Widget.Material3.TextInputLayout.OutlinedBox" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:hint="Text Color (#RRGGBB)" android:tag="text_color_rrggbb">
             <com.google.android.material.textfield.TextInputEditText android:id="@+id/inputSettingsTextColor" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="text" android:maxLength="9" android:singleLine="true" />
         </com.google.android.material.textfield.TextInputLayout>
         <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/settingsAutoRotate" android:layout_width="match_parent" android:layout_height="wrap_content" />
@@ -23,12 +23,12 @@
         <LinearLayout android:id="@+id/layoutOutlineConfig" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
             <TextView android:id="@+id/tvSettingsOutlineThickness" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="8dp" />
             <com.google.android.material.slider.Slider android:id="@+id/sliderSettingsOutlineThickness" android:layout_width="match_parent" android:layout_height="wrap_content" android:valueFrom="1" android:valueTo="10" />
-            <com.google.android.material.textfield.TextInputLayout style="@style/Widget.Material3.TextInputLayout.OutlinedBox" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:hint="Outline Color (#RRGGBB)">
+            <com.google.android.material.textfield.TextInputLayout style="@style/Widget.Material3.TextInputLayout.OutlinedBox" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:hint="Outline Color (#RRGGBB)" android:tag="outline_color_rrggbb">
                 <com.google.android.material.textfield.TextInputEditText android:id="@+id/inputSettingsOutlineColor" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="text" android:maxLength="9" android:singleLine="true" />
             </com.google.android.material.textfield.TextInputLayout>
         </LinearLayout>
         <com.google.android.material.materialswitch.MaterialSwitch android:id="@+id/settingsEraserMode" android:layout_width="match_parent" android:layout_height="wrap_content" />
-        <com.google.android.material.textfield.TextInputLayout style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:hint="App Language">
+        <com.google.android.material.textfield.TextInputLayout style="@style/Widget.Material3.TextInputLayout.OutlinedBox.ExposedDropdownMenu" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:hint="App Language" android:tag="app_language">
             <AutoCompleteTextView android:id="@+id/spinnerAppLanguage" android:layout_width="match_parent" android:layout_height="wrap_content" android:inputType="none" />
         </com.google.android.material.textfield.TextInputLayout>
         <TextView android:id="@+id/tvSettingsMergeVertical" android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="12dp" />

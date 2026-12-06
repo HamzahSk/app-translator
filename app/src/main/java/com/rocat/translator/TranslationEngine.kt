@@ -6,9 +6,7 @@ import android.graphics.Rect
 import android.util.Log
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.nl.languageid.LanguageIdentification
-import com.google.mlkit.nl.languageid.LanguageIdentifier
 import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -31,6 +29,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.resume
@@ -71,46 +71,25 @@ class TranslationEngine(private val context: Context) {
 
     // ISSUE-011 FIX: Everything runs off the main thread. Heavy clients are
     // initialized lazily (only on first use) so the service starts instantly.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    // PHASE 7 FIX: Independent background job (CPU-bound, Default) for the ML Kit
-    // pre-load, fully decoupled from the capture pipeline so a warm-up never
-    // blocks/stalls a real OCR/translate request.
-    private val preloadScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val engineJob = SupervisorJob()
+    private val scope = CoroutineScope(engineJob + Dispatchers.Default)
 
     @Volatile private var activeJob: Job? = null
 
     @Volatile private var activeProcessId: String? = null
 
-    @Volatile private var preloadJob: Job? = null
-
     @Volatile private var networkAvailable = true
-    private val bitmapLock = Any()
-    private var activeBitmap: Bitmap? = null
+    private val pipelineMutex = Mutex()
 
     private val statusBarHeight: Int by lazy {
         val resourceId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
         if (resourceId > 0) context.resources.getDimensionPixelSize(resourceId) else 0
     }
 
-    // Lazy: LanguageIdentification client is created on first use, inside an IO coroutine.
-    private var languageIdentifier: LanguageIdentifier? = null
-
-    @Volatile private var activeRecognizer: TextRecognizer? = null
-
-    // ISSUE-003 FIX: Cache translators per language pair to avoid per-block creation
-    private val translatorCache = mutableMapOf<String, Translator>()
-
-    private fun getLanguageIdentifier(): LanguageIdentifier = synchronized(this) {
-        languageIdentifier ?: LanguageIdentification.getClient().also { languageIdentifier = it }
-    }
-
     // Lazy: network client is only built when online mode is actually used.
     private val onlineTranslator by lazy { OnlineTranslator(context) }
 
-    init {
-        preloadJob = preloadScope.launch(Dispatchers.Default) { preloadOfflineModel() }
-    }
+    private data class PipelineSettings(val sourceLanguage: String, val targetLanguage: String, val mode: String)
 
     private val scanningIndicatorKey = "phase7_scanning"
 
@@ -125,9 +104,13 @@ class TranslationEngine(private val context: Context) {
         val height = (48 * density).toInt()
         val left = (metrics.widthPixels - width) / 2
         val top = metrics.heightPixels / 3
-        overlayManager.drawLoadingBubble(Rect(left, top, left + width, top + height), scanningIndicatorKey)
-        withContext(Dispatchers.Main) { }
+        drawLoading(Rect(left, top, left + width, top + height), scanningIndicatorKey)
         delay(50)
+    }
+
+    private suspend fun drawLoading(bounds: Rect, key: String) = withContext(Dispatchers.Main) {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        if (!TranslationControlState.paused) overlayManager.drawLoadingBubble(bounds, key)
     }
 
     // FASE 6 FIX: ML Kit can freeze internally and hang the coroutine forever.
@@ -140,32 +123,11 @@ class TranslationEngine(private val context: Context) {
         null
     }
 
-    private suspend fun preloadOfflineModel(force: Boolean = false) {
-        if (!force && config.translationMode != "offline") return
-        val source = config.sourceLanguage.takeUnless { it == "auto" } ?: "en"
-        val target = config.targetLanguage
-        runCatching { getTranslator(source, target).downloadModelIfNeeded().await() }
-        // PHASE 7 FIX: Warm the OCR + translate models into RAM from inside the
-        // independent preloadScope (Dispatchers.Default, CPU-bound). The clients
-        // are created lock-free (see getRecognizer/getTranslator), so a real
-        // capture can instantiate its own recognizer concurrently without stalls.
-        runCatching {
-            val dummy = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
-            try {
-                val dummyImage = InputImage.fromBitmap(dummy, 0)
-                recognize(source, dummyImage, "PreloadOCR", trackAsActive = false)
-                mlKitCall("PreloadTranslate") { getTranslator(source, target).translate("test").await() }
-            } finally {
-                dummy.recycle()
-            }
-        }
-    }
-
     // PHASE 7 FIX: Client creation happens OUTSIDE the lock. TextRecognition.
     // getClient() can take time on first call; previously it ran inside a
     // synchronized block, so a pre-load warm-up could block a real capture's
     // getRecognizer() and stall the first screenshot.
-    private fun createRecognizer(code: String): TextRecognizer = when (code) {
+    private fun createRecognizer(code: String): TextRecognizer = when (ocrScriptForLanguage(code)) {
         "ja" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
         "ko" -> TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build())
         "zh" -> TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -173,87 +135,96 @@ class TranslationEngine(private val context: Context) {
         else -> TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    private suspend fun recognize(code: String, image: InputImage, tag: String, trackAsActive: Boolean = true): Text? {
-        activeProcessId?.let { ProcessMonitor.update(it, "OCR", "$tag using $code recognizer", "RUNNING") }
-        val recognizer = createRecognizer(code)
-        if (trackAsActive) activeRecognizer = recognizer
-        return try {
-            mlKitCall(tag) { recognizer.process(image).await() }
-        } finally {
-            if (trackAsActive && activeRecognizer === recognizer) activeRecognizer = null
-            runCatching { recognizer.close() }
+    private suspend fun recognize(code: String, bitmap: Bitmap, tag: String): Text? {
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        // ML Kit Tasks do not cancel with the coroutine. Give OCR its own bitmap lease,
+        // released only by task completion, so scrolling can cancel the pipeline immediately.
+        val owned = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val recognizer = try {
+            createRecognizer(code)
+        } catch (e: Exception) {
+            owned.recycle()
+            throw e
         }
+        val task = try {
+            recognizer.process(InputImage.fromBitmap(owned, 0))
+        } catch (e: Exception) {
+            owned.recycle()
+            recognizer.close()
+            throw e
+        }
+        task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) {
+            recognizer.close()
+            owned.recycle()
+        }
+        return mlKitCall(tag) { task.await() }
     }
 
-    private fun getTranslator(sourceLang: String, targetLang: String): Translator {
-        val key = "${sourceLang}_$targetLang"
-        val cached = synchronized(translatorCache) { translatorCache[key] }
-        if (cached != null) return cached
-        val created = Translation.getClient(
-            TranslatorOptions.Builder()
-                .setSourceLanguage(sourceLang)
-                .setTargetLanguage(targetLang)
-                .build(),
-        )
-        return synchronized(translatorCache) {
-            translatorCache[key] ?: created.also { translatorCache[key] = it }
+    private suspend fun identifyLanguage(text: String): String? {
+        val identifier = LanguageIdentification.getClient()
+        val task = try {
+            identifier.identifyLanguage(text)
+        } catch (e: Exception) {
+            identifier.close()
+            throw e
         }
+        task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { identifier.close() }
+        return mlKitCall("LanguageIdentify") { task.await() }
     }
 
     // ISSUE-011 FIX: Async pipeline. Bitmap conversion + OCR + translation all run
     // on Dispatchers.IO, so the main thread is never blocked.
     fun processImage(bitmap: Bitmap) {
-        synchronized(bitmapLock) {
-            activeJob?.cancel()
-            activeProcessId?.let { ProcessMonitor.finish(it, "Superseded by a newer capture", "CANCELLED") }
-            activeBitmap?.takeUnless { it === bitmap }?.let { old -> runCatching { old.recycle() } }
-            activeBitmap = bitmap
-        }
+        activeJob?.cancel()
+        overlayManager.clearOverlays()
+        activeProcessId?.let { ProcessMonitor.finish(it, "Superseded by a newer capture", "CANCELLED") }
+        val settings = PipelineSettings(config.sourceLanguage, config.targetLanguage, config.translationMode)
         val processId = "translation-${System.nanoTime()}"
         activeProcessId = processId
         ProcessMonitor.start(processId, "Pipeline", "Queued for OCR")
         activeJob = scope.launch(Dispatchers.IO) {
             try {
-                processImageInternal(bitmap)
+                pipelineMutex.withLock {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    processImageInternal(bitmap, settings)
+                }
                 ProcessMonitor.finish(processId, "OCR and translation pipeline completed")
             } catch (ce: CancellationException) {
                 ProcessMonitor.finish(processId, "Pipeline cancelled", "CANCELLED")
-                overlayManager.clearOverlays()
                 throw ce
             } catch (e: Exception) {
-                ProcessMonitor.finish(processId, e.message ?: "Pipeline failed", "FAILED")
-                Log.e("Translator", "Processing failed", e)
+                ProcessMonitor.finish(processId, "Pipeline failed; check packages or provider settings", "FAILED")
+                Log.e("Translator", "Processing failed")
+                withContext(Dispatchers.Main) {
+                    if (activeProcessId == processId && !TranslationControlState.paused) {
+                        android.widget.Toast.makeText(context, I18nManager(context).get("pipeline_failed"), android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }
             } finally {
                 if (activeProcessId == processId) activeProcessId = null
-                synchronized(bitmapLock) {
-                    if (activeBitmap === bitmap) activeBitmap = null
-                }
-                runCatching { if (!bitmap.isRecycled) bitmap.recycle() }
             }
+        }.also { job ->
+            // Completion runs even if cancellation happens before launch starts.
+            job.invokeOnCompletion { if (!bitmap.isRecycled) bitmap.recycle() }
         }
     }
 
-    private suspend fun processImageInternal(bitmap: Bitmap) {
+    private suspend fun processImageInternal(bitmap: Bitmap, settings: PipelineSettings) {
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         showScanningIndicator()
-        val image = InputImage.fromBitmap(bitmap, 0)
         try {
-            if (config.sourceLanguage == "auto") {
-                val supportedCodes = listOf("ja", "ko", "zh", "hi", "en")
-                val installedCodes = supportedCodes.filter { config.isModelInstalled(it) }
-
-                if (installedCodes.isEmpty()) {
-                    Log.e("Translator", "Auto-detect failed: No OCR models are installed!")
-                    return
-                }
-                runFallbackChain(image, installedCodes, 0, bitmap)
+            if (settings.sourceLanguage == "auto") {
+                val installedCodes = listOf("ja", "ko", "zh", "hi", "en")
+                runFallbackChain(installedCodes, bitmap, settings)
             } else {
                 try {
-                    val text = recognize(config.sourceLanguage, image, "OCR")
+                    val text = recognize(settings.sourceLanguage, bitmap, "OCR")
                     overlayManager.removeLoading(scanningIndicatorKey)
-                    if (text != null && text.text.isNotBlank()) identifyAndTranslate(text, bitmap)
+                    if (text != null && text.text.isNotBlank()) identifyAndTranslate(text, bitmap, settings)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.e("Translator", "OCR Failed", e)
+                    throw e
                 }
             }
         } finally {
@@ -261,97 +232,131 @@ class TranslationEngine(private val context: Context) {
         }
     }
 
-    private suspend fun runFallbackChain(image: InputImage, codes: List<String>, index: Int, bitmap: Bitmap) {
-        if (index >= codes.size) return
-        try {
-            val text = recognize(codes[index], image, "OCR-${codes[index]}")
-            if (text != null && text.text.isNotBlank()) {
-                overlayManager.removeLoading(scanningIndicatorKey)
-                identifyAndTranslate(text, bitmap)
-            } else {
-                runFallbackChain(image, codes, index + 1, bitmap)
+    private suspend fun runFallbackChain(codes: List<String>, bitmap: Bitmap, settings: PipelineSettings) {
+        var lastFailure: Exception? = null
+        var best: Text? = null
+        var bestScore = 0
+        for (code in codes) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val text = try {
+                recognize(code, bitmap, "OCR-$code")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastFailure = e
+                null
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            runFallbackChain(image, codes, index + 1, bitmap)
+            if (text != null) {
+                val score = ocrCandidateScore(code, text.text)
+                if (score > bestScore) {
+                    best = text
+                    bestScore = score
+                }
+            }
+        }
+        overlayManager.removeLoading(scanningIndicatorKey)
+        val selected = best
+        if (selected != null) {
+            identifyAndTranslate(selected, bitmap, settings)
+        } else if (lastFailure != null) {
+            throw lastFailure
         }
     }
 
-    private suspend fun identifyAndTranslate(visionText: Text, bitmap: Bitmap) {
+    private suspend fun identifyAndTranslate(visionText: Text, bitmap: Bitmap, settings: PipelineSettings) {
         val fullText = visionText.text
         try {
             activeProcessId?.let { ProcessMonitor.update(it, "OCR", "Identifying source language", "RUNNING") }
-            var languageCode = mlKitCall("LanguageIdentify") { getLanguageIdentifier().identifyLanguage(fullText).await() }
-
-            // FIX: Kalau ML Kit bingung ("und"), jangan dibatalkan!
-            // Gunakan bahasa dari pengaturan sebagai cadangan.
-            if (languageCode == null || languageCode == "und") {
-                languageCode = if (config.sourceLanguage != "auto") config.sourceLanguage else "en"
+            val identified = if (settings.sourceLanguage == "auto") {
+                identifyLanguage(fullText)
+            } else {
+                settings.sourceLanguage
             }
+            val languageCode = resolveTranslationLanguage(identified)
+                ?: throw IllegalArgumentException("Source language could not be identified")
 
             // Lanjut gas translate
-            if (config.translationMode != "offline" && networkAvailable) {
+            if (settings.mode != "offline" && networkAvailable) {
                 activeProcessId?.let { ProcessMonitor.update(it, "Translator", "Online batch request via ${config.apiProvider}", "RUNNING") }
-                onlineTranslate(visionText, languageCode, bitmap)
+                onlineTranslate(visionText, languageCode, bitmap, settings)
             } else {
-                activeProcessId?.let { ProcessMonitor.update(it, "Translator", "Offline ML Kit: $languageCode to ${config.targetLanguage}", "RUNNING") }
-                translateBlocks(visionText, languageCode, bitmap)
+                activeProcessId?.let { ProcessMonitor.update(it, "Translator", "Offline ML Kit: $languageCode to ${settings.targetLanguage}", "RUNNING") }
+                translateBlocks(visionText, languageCode, bitmap, settings)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Translator", "Language identification failed", e)
+            throw e
         }
     }
 
-    private suspend fun translateBlocks(visionText: Text, sourceLangCode: String, bitmap: Bitmap) {
-        val targetLangCode = config.targetLanguage
+    private suspend fun translateBlocks(visionText: Text, sourceLangCode: String, bitmap: Bitmap, settings: PipelineSettings) {
+        val source = com.google.mlkit.nl.translate.TranslateLanguage.fromLanguageTag(sourceLangCode)
+            ?: throw IllegalArgumentException("Unsupported source language")
+        val targetLangCode = com.google.mlkit.nl.translate.TranslateLanguage.fromLanguageTag(settings.targetLanguage)
+            ?: throw IllegalArgumentException("Unsupported target language")
 
-        // ISSUE-003 FIX: Reuse a single translator for the entire batch
-        val translator = getTranslator(sourceLangCode, targetLangCode)
-        // PHASE 8 FIX: Use merged blocks so neighbouring fragments of the same
-        // speech bubble share one translation request and one bubble overlay.
         val mergedBlocks = mergeBlocks(visionText.textBlocks, bitmap)
-        mergedBlocks.forEachIndexed { index, block ->
-            adjustedBoundingBox(block.rect)?.let { overlayManager.drawLoadingBubble(it, "offline_$index") }
-        }
-
+        if (mergedBlocks.isEmpty()) return
+        val translator = Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(source).setTargetLanguage(targetLangCode).build())
+        var releaseTranslator: (() -> Unit) = { translator.close() }
         try {
-            translator.downloadModelIfNeeded().await()
+            mergedBlocks.forEachIndexed { index, block ->
+                adjustedBoundingBox(block.rect)?.let { drawLoading(it, "offline_$index") }
+            }
+            translator.downloadModelIfNeeded().also { task ->
+                releaseTranslator = {
+                    task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { translator.close() }
+                    Unit
+                }
+            }.await()
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             val translatedBubbles = mutableListOf<OverlayManager.Bubble>()
             for ((index, block) in mergedBlocks.withIndex()) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val rect = adjustedBoundingBox(block.rect) ?: continue
                 try {
-                    val translatedText = mlKitCall("Translate") { translator.translate(block.text).await() }
+                    val translatedText =
+                        mlKitCall("Translate") {
+                            translator.translate(block.text).also { task ->
+                                releaseTranslator = {
+                                    task.addOnCompleteListener(java.util.concurrent.Executor { it.run() }) { translator.close() }
+                                    Unit
+                                }
+                            }.await()
+                        }
+                    checkNotNull(translatedText) { "Translation timed out" }
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if (translatedText != null) {
+                    if (translatedText.isNotBlank()) {
                         translatedBubbles += OverlayManager.Bubble(translatedText, rect, block.rotation, block.sampledColor, block.detectedTextColor)
                     }
                     overlayManager.removeLoading("offline_$index")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e("Translator", "Block translation failed", e)
+                    throw e
                 }
             }
             if (activeJob == null || TranslationControlState.paused) {
                 return
             }
 
-            if (translatedBubbles.isNotEmpty()) overlayManager.drawTranslationBatch(translatedBubbles)
+            withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!TranslationControlState.paused && translatedBubbles.isNotEmpty()) overlayManager.drawTranslationBatch(translatedBubbles)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e("Translator", "Model download failed", e)
+            throw e
         } finally {
             mergedBlocks.indices.forEach { overlayManager.removeLoading("offline_$it") }
+            releaseTranslator()
         }
     }
 
     // ISSUE-012 FIX: Online translation mode (OpenAI / Gemini compatible APIs).
-    private suspend fun onlineTranslate(visionText: Text, sourceLangCode: String, bitmap: Bitmap) {
+    private suspend fun onlineTranslate(visionText: Text, sourceLangCode: String, bitmap: Bitmap, settings: PipelineSettings) {
         // PHASE 8 FIX: Merge neighbouring fragments into single bubbles before
         // sending them to the API so we get one translated result per bubble
         // and one overlay per bubble instead of overlapping duplicates.
@@ -360,12 +365,12 @@ class TranslationEngine(private val context: Context) {
         if (blocks.isEmpty()) return
         blocks.forEachIndexed { index, block ->
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            overlayManager.drawLoadingBubble(adjustedBoundingBox(block.rect)!!, index.toString())
+            drawLoading(adjustedBoundingBox(block.rect)!!, index.toString())
         }
         try {
-            val translated = onlineTranslator.translateBatch(blocks.map { it.text }, config.targetLanguage)
+            val translated = onlineTranslator.translateBatch(blocks.map { it.text }, settings.targetLanguage)
             if (translated == null) {
-                if (!networkAvailable) translateBlocks(visionText, sourceLangCode, bitmap)
+                if (!networkAvailable) translateBlocks(visionText, sourceLangCode, bitmap, settings) else error("Invalid online response")
                 return
             }
             val translatedBubbles = mutableListOf<OverlayManager.Bubble>()
@@ -380,19 +385,19 @@ class TranslationEngine(private val context: Context) {
                 return
             }
 
-            if (translatedBubbles.isNotEmpty()) overlayManager.drawTranslationBatch(translatedBubbles)
+            withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!TranslationControlState.paused && translatedBubbles.isNotEmpty()) overlayManager.drawTranslationBatch(translatedBubbles)
+            }
         } catch (e: CancellationException) {
-            overlayManager.clearOverlays()
             throw e
         } catch (e: NullPointerException) {
             Log.e("Translator", "Online batch contained null data", e)
         } catch (e: IndexOutOfBoundsException) {
             Log.e("Translator", "Online batch segment count mismatch", e)
         } catch (e: Exception) {
-            Log.e("Translator", "Online batch translation failed", e)
-            if (!networkAvailable) {
-                translateBlocks(visionText, sourceLangCode, bitmap)
-            }
+            Log.e("Translator", "Online batch translation failed")
+            if (!networkAvailable) translateBlocks(visionText, sourceLangCode, bitmap, settings) else throw e
         } finally {
             blocks.indices.forEach { overlayManager.removeLoading(it.toString()) }
         }
@@ -402,17 +407,7 @@ class TranslationEngine(private val context: Context) {
     fun close() {
         cancelAllProcesses()
         scope.cancel()
-        preloadScope.cancel()
-        runCatching { languageIdentifier?.close() }
-        languageIdentifier = null
-        runCatching { activeRecognizer?.close() }
-        activeRecognizer = null
-        translatorCache.values.forEach { runCatching { it.close() } }
-        translatorCache.clear()
-        synchronized(bitmapLock) {
-            activeBitmap?.let { runCatching { if (!it.isRecycled) it.recycle() } }
-            activeBitmap = null
-        }
+
         overlayManager.clearOverlays()
     }
 
@@ -423,8 +418,7 @@ class TranslationEngine(private val context: Context) {
 
     fun cancelAllProcesses() {
         cancelActivePipeline()
-        preloadJob?.cancel()
-        preloadJob = null
+        overlayManager.clearOverlays()
     }
 
     private fun cancelActivePipeline() {
@@ -432,16 +426,10 @@ class TranslationEngine(private val context: Context) {
         activeJob = null
         activeProcessId?.let { ProcessMonitor.finish(it, "Cancelled by process control", "CANCELLED") }
         activeProcessId = null
-        runCatching { activeRecognizer?.close() }
-        activeRecognizer = null
     }
 
     fun onConnectivityChanged(available: Boolean) {
         networkAvailable = available
-        if (!available && config.translationMode != "offline") {
-            preloadJob?.cancel()
-            preloadJob = preloadScope.launch(Dispatchers.IO) { preloadOfflineModel(force = true) }
-        }
     }
 
     fun hardPause() {

@@ -331,9 +331,9 @@ class ScreenCaptureService : Service() {
         val view = object : View(this) {
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             override fun onDraw(canvas: Canvas) {
-                paint.color = Color.rgb(0, 137, 123)
+                paint.color = overlayAccent(this@ScreenCaptureService)
                 canvas.drawCircle(width / 2f, height / 2f, width / 2f, paint)
-                paint.color = Color.WHITE
+                paint.color = if (overlayDark(this@ScreenCaptureService)) Color.parseColor("#0D141F") else Color.WHITE
                 if (TranslationControlState.paused) {
                     canvas.drawPath(
                         android.graphics.Path().apply {
