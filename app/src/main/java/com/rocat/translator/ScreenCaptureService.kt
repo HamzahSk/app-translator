@@ -9,9 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -52,6 +50,13 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private lateinit var translationEngine: TranslationEngine
     private lateinit var connectivityManager: ConnectivityManager
+    private val config by lazy { ConfigManager(this) }
+    private var selector: RegionSelectionOverlay? = null
+    private var frameWidth = 0
+    private var frameHeight = 0
+    private var destroyed = false
+    private var captureOrientation = 0
+    private var captureGeneration = 0L
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
 
     @Volatile private var networkAvailable = false
@@ -73,17 +78,27 @@ class ScreenCaptureService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 "com.rocat.translator.CLEAR_OVERLAY" -> {
+                    closeSelection()
                     captureJob?.cancel()
                     translationEngine.clearOverlays()
                 }
                 ACTION_CLEAR_PROCESSES -> clearAllProcesses()
-                else -> captureScreen()
+                ACTION_MODE_CHANGED -> {
+                    closeSelection()
+                    captureJob?.cancel()
+                    translationEngine.clearOverlays()
+                    updateControls()
+                }
+                ACTION_SELECT_REGION -> openSelection()
+                else -> if (shouldCaptureAutomatically(config.captureMode, TranslationControlState.paused, TranslationControlState.selecting)) captureScreen()
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        TranslationControlState.paused = false
+        TranslationControlState.selecting = false
         createNotificationChannel()
         translationEngine = TranslationEngine(this)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
@@ -97,6 +112,8 @@ class ScreenCaptureService : Service() {
             addAction("com.rocat.translator.TRIGGER_CAPTURE")
             addAction("com.rocat.translator.CLEAR_OVERLAY")
             addAction(ACTION_CLEAR_PROCESSES)
+            addAction(ACTION_MODE_CHANGED)
+            addAction(ACTION_SELECT_REGION)
         }
         ContextCompat.registerReceiver(
             this,
@@ -107,7 +124,13 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_PAUSE) {
+            togglePause()
+            return START_NOT_STICKY
+        }
         if (intent?.action == "ACTION_STOP") {
+            TranslationControlState.paused = true
+            closeSelection()
             captureJob?.cancel()
             translationEngine.hardPause()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -132,11 +155,21 @@ class ScreenCaptureService : Service() {
         )
 
         val notification = NotificationCompat.Builder(this, "ScreenTranslatorChannel")
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_select)
             .setContentTitle(i18n.get("service_notification_title"))
             .setContentText(i18n.get("service_notification_text"))
             .setOngoing(true)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopPendingIntent)
+            .addAction(R.drawable.ic_stop, i18n.get("stop_service"), stopPendingIntent)
+            .addAction(
+                R.drawable.ic_pause,
+                i18n.get("pause_resume"),
+                android.app.PendingIntent.getService(
+                    this,
+                    1,
+                    Intent(this, ScreenCaptureService::class.java).setAction(ACTION_PAUSE),
+                    android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT,
+                ),
+            )
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -162,6 +195,8 @@ class ScreenCaptureService : Service() {
                 object : android.media.projection.MediaProjection.Callback() {
                     override fun onStop() {
                         super.onStop()
+                        TranslationControlState.paused = true
+                        closeSelection()
                         captureJob?.cancel()
                         translationEngine.hardPause()
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -201,6 +236,9 @@ class ScreenCaptureService : Service() {
             density = metrics.densityDpi
         }
 
+        frameWidth = width
+        frameHeight = height
+        captureOrientation = resources.configuration.orientation
         imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
 
         virtualDisplay = mediaProjection?.createVirtualDisplay(
@@ -213,12 +251,14 @@ class ScreenCaptureService : Service() {
             null,
             null,
         )
+        updateControls()
     }
 
-    private fun captureScreen() {
+    private fun captureScreen(region: CaptureRegion? = null) {
         if (TranslationControlState.paused) return
         translationEngine.clearOverlays()
         captureJob?.cancel()
+        val expectedGeneration = ++captureGeneration
         val processId = "capture-${System.nanoTime()}"
         ProcessMonitor.start(processId, "Capture", "Waiting for latest screen frame")
         captureJob = serviceScope.launch(Dispatchers.IO) {
@@ -227,9 +267,26 @@ class ScreenCaptureService : Service() {
             var handedOff = false
             try {
                 // Acquisition can fail while the service is releasing its ImageReader.
-                image = imageReader?.acquireLatestImage()
+                if (region != null) {
+                    // Discard the last frame containing our selector/control strip, then wait
+                    // for the compositor to deliver a fresh frame after those windows close.
+                    imageReader?.acquireLatestImage()?.close()
+                    kotlinx.coroutines.delay(160)
+                }
+                for (attempt in 0 until 10) {
+                    ensureActive()
+                    image = imageReader?.acquireLatestImage()
+                    if (image != null) break
+                    kotlinx.coroutines.delay(40)
+                }
                 if (image == null) {
                     ProcessMonitor.finish(processId, "No new screen frame available", "SKIPPED")
+                    if (region != null) {
+                        withContext(Dispatchers.Main) {
+                            ensureActive()
+                            Toast.makeText(this@ScreenCaptureService, i18n.get("capture_retry"), Toast.LENGTH_LONG).show()
+                        }
+                    }
                     return@launch
                 }
                 ProcessMonitor.update(processId, "Capture", "Converting screen frame to bitmap", "RUNNING")
@@ -255,6 +312,15 @@ class ScreenCaptureService : Service() {
                         frame.recycle()
                     }
                 }
+                val selectedFrame = if (region == null) {
+                    screenFrame
+                } else {
+                    require(region.left >= 0 && region.top >= 0 && region.right <= screenFrame.width && region.bottom <= screenFrame.height)
+                    Bitmap.createBitmap(screenFrame, region.left, region.top, region.width, region.height).also {
+                        bitmap = it
+                        if (it !== screenFrame) screenFrame.recycle()
+                    }
+                }
                 image.close()
                 image = null
                 ensureActive()
@@ -264,7 +330,8 @@ class ScreenCaptureService : Service() {
                 withContext(Dispatchers.Main) {
                     ensureActive()
                     if (!TranslationControlState.paused) {
-                        translationEngine.processImage(screenFrame)
+                        check(resources.configuration.orientation == captureOrientation) { "Display orientation changed; restart capture" }
+                        translationEngine.processImage(selectedFrame, region?.left ?: 0, region?.top ?: 0)
                         handedOff = true
                     }
                 }
@@ -278,16 +345,21 @@ class ScreenCaptureService : Service() {
                 withContext(Dispatchers.Main) {
                     ensureActive()
                     translationEngine.clearOverlays()
+                    if (region != null) Toast.makeText(this@ScreenCaptureService, i18n.get("capture_retry"), Toast.LENGTH_LONG).show()
                 }
                 Log.e("Translator", "Capture failed", e)
             } finally {
                 image?.close()
                 if (!handedOff) bitmap?.recycle()
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    if (!destroyed && selector == null && captureGeneration == expectedGeneration) controlBall?.visibility = View.VISIBLE
+                }
             }
         }
     }
 
     private fun clearAllProcesses() {
+        closeSelection()
         captureJob?.cancel()
         captureJob = null
         translationEngine.cancelAllProcesses()
@@ -329,6 +401,9 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        TranslationControlState.paused = true
+        closeSelection()
         super.onDestroy()
         unregisterReceiver(captureReceiver)
         runCatching { connectivityManager.unregisterNetworkCallback(networkCallback) }
@@ -342,108 +417,166 @@ class ScreenCaptureService : Service() {
         removeControlBall()
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (newConfig.orientation == captureOrientation) return
+        // Projection dimensions belong to the consent session. Never apply old coordinates
+        // after rotation; require a fresh system-approved session with the new dimensions.
+        closeSelection()
+        captureJob?.cancel()
+        translationEngine.hardPause()
+        TranslationControlState.paused = true
+        updateControls()
+        Toast.makeText(this, i18n.get("restart_after_rotation"), Toast.LENGTH_LONG).show()
+    }
+
+    private fun openSelection() {
+        if (destroyed || config.captureMode != CaptureMode.MANUAL || TranslationControlState.paused || mediaProjection == null || selector != null) return
+        if (resources.configuration.orientation != captureOrientation) {
+            Toast.makeText(this, i18n.get("restart_after_rotation"), Toast.LENGTH_LONG).show()
+            return
+        }
+        captureJob?.cancel()
+        translationEngine.clearOverlays()
+        controlBall?.visibility = View.GONE
+        TranslationControlState.selecting = true
+        val overlay = RegionSelectionOverlay(this, frameWidth, frameHeight, { region ->
+            closeSelection(restoreControls = false)
+            captureScreen(region)
+        }, { closeSelection() })
+        selector = overlay
+        try {
+            overlay.show()
+        } catch (_: Exception) {
+            closeSelection()
+            Toast.makeText(this, i18n.get("selection_failed"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun closeSelection(restoreControls: Boolean = true) {
+        selector?.close()
+        selector = null
+        TranslationControlState.selecting = false
+        if (restoreControls) controlBall?.visibility = View.VISIBLE
+    }
+
+    private fun togglePause() {
+        closeSelection()
+        captureJob?.cancel()
+        TranslationControlState.paused = !TranslationControlState.paused
+        translationEngine.hardPause()
+        updateControls()
+    }
+
     private var controlBall: View? = null
     private var controlParams: WindowManager.LayoutParams? = null
-    private val controlHideHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var modeButton: androidx.appcompat.widget.AppCompatImageButton? = null
+    private var selectButton: androidx.appcompat.widget.AppCompatImageButton? = null
+    private var pauseButton: androidx.appcompat.widget.AppCompatImageButton? = null
+
+    private fun updateControls() {
+        val manual = config.captureMode == CaptureMode.MANUAL
+        modeButton?.setImageResource(if (manual) R.drawable.ic_select else R.drawable.ic_auto)
+        modeButton?.contentDescription = i18n.get(if (manual) "switch_automatic" else "switch_manual")
+        selectButton?.visibility = if (manual) View.VISIBLE else View.GONE
+        selectButton?.isEnabled = !TranslationControlState.paused && virtualDisplay != null
+        pauseButton?.setImageResource(if (TranslationControlState.paused) R.drawable.ic_play else R.drawable.ic_pause)
+        pauseButton?.contentDescription = i18n.get(if (TranslationControlState.paused) "resume" else "pause")
+    }
+
     private fun showControlBall() {
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val ballConfig = ConfigManager(this)
-        val size = (ballConfig.floatingBallSizeDp * resources.displayMetrics.density).toInt()
-        val view = object : View(this) {
-            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            override fun onDraw(canvas: Canvas) {
-                paint.color = overlayAccent(this@ScreenCaptureService)
-                canvas.drawCircle(width / 2f, height / 2f, width / 2f, paint)
-                paint.color = if (overlayDark(this@ScreenCaptureService)) Color.parseColor("#0D141F") else Color.WHITE
-                if (TranslationControlState.paused) {
-                    canvas.drawPath(
-                        android.graphics.Path().apply {
-                            moveTo(width * .42f, height * .3f)
-                            lineTo(width * .7f, height / 2f)
-                            lineTo(width * .42f, height * .7f)
-                            close()
-                        },
-                        paint,
-                    )
-                } else {
-                    canvas.drawRect(width * .35f, height * .3f, width * .45f, height * .7f, paint)
-                    canvas.drawRect(width * .55f, height * .3f, width * .65f, height * .7f, paint)
-                }
+        val density = resources.displayMetrics.density
+        val size = minOf((config.floatingBallSizeDp * density).toInt(), (resources.displayMetrics.widthPixels - (24 * density).toInt()) / 5)
+            .coerceAtLeast((48 * density).toInt())
+        val strip = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 20 * density
+                setColor(Color.parseColor(if (overlayDark(this@ScreenCaptureService)) "#162233" else "#F4F8F4"))
+                setStroke((1 * density).toInt(), overlayAccent(this@ScreenCaptureService))
             }
+            elevation = 4 * density
         }
+        fun button(key: String, icon: Int, action: () -> Unit): androidx.appcompat.widget.AppCompatImageButton = androidx.appcompat.widget.AppCompatImageButton(this).apply {
+            layoutParams = android.widget.LinearLayout.LayoutParams(size, size)
+            setImageResource(icon)
+            val inset = (size - 24 * density).toInt() / 2
+            setPadding(inset, inset, inset, inset)
+            val accent = overlayAccent(this@ScreenCaptureService)
+            imageTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_enabled), intArrayOf()),
+                intArrayOf(accent, androidx.core.graphics.ColorUtils.setAlphaComponent(accent, 90)),
+            )
+            val attr = android.util.TypedValue()
+            theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, attr, true)
+            setBackgroundResource(attr.resourceId)
+            contentDescription = i18n.get(key)
+            setOnClickListener { action() }
+            strip.addView(this)
+        }
+        val drag = button("move_controls", R.drawable.ic_drag) { }
+        modeButton = button("switch_manual", R.drawable.ic_auto) {
+            closeSelection()
+            captureJob?.cancel()
+            translationEngine.clearOverlays()
+            config.captureMode = if (config.captureMode == CaptureMode.MANUAL) CaptureMode.AUTOMATIC else CaptureMode.MANUAL
+            updateControls()
+            sendBroadcast(Intent(ACTION_MODE_CHANGED).setPackage(packageName))
+            Toast.makeText(this, i18n.get(if (config.captureMode == CaptureMode.MANUAL) "manual_hint" else "automatic_hint"), Toast.LENGTH_SHORT).show()
+        }
+        selectButton = button("select_region", R.drawable.ic_select) { openSelection() }
+        pauseButton = button("pause", R.drawable.ic_pause) { togglePause() }
+        button("stop_service", R.drawable.ic_stop) { startService(Intent(this, ScreenCaptureService::class.java).setAction("ACTION_STOP")) }
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
-        val hideRunnable =
-            Runnable {
-                val edge = if ((controlParams?.x ?: 0) < resources.displayMetrics.widthPixels / 2) 0 else resources.displayMetrics.widthPixels - size
-                view.animate().translationX((edge - (controlParams?.x ?: 0)).toFloat()).alpha(.5f).setDuration(250).start()
-            }
-        fun scheduleHide() {
-            controlHideHandler.removeCallbacksAndMessages(null)
-            controlHideHandler.postDelayed(hideRunnable, 5000)
-        }
-        view.setOnTouchListener { _, e ->
-            when (e.action) {
+        drag.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    captureJob?.cancel()
-                    translationEngine.hardPause()
-                    view.animate().translationX(0f).alpha(1f).setDuration(150).start()
-                    downX = e.rawX
-                    downY = e.rawY
+                    downX = event.rawX
+                    downY = event.rawY
                     startX = controlParams?.x ?: 0
                     startY = controlParams?.y ?: 0
-                    true
+                    captureJob?.cancel()
+                    translationEngine.clearOverlays()
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    controlParams?.let {
-                        it.x = startX + (e.rawX - downX).toInt()
-                        it.y = startY + (e.rawY - downY).toInt()
-                        wm.updateViewLayout(view, it)
-                    }
-                    true
+                MotionEvent.ACTION_MOVE -> controlParams?.let {
+                    it.x = (startX + event.rawX - downX).toInt().coerceIn(0, (resources.displayMetrics.widthPixels - strip.width).coerceAtLeast(0))
+                    it.y = (startY + event.rawY - downY).toInt().coerceIn(0, (resources.displayMetrics.heightPixels - size).coerceAtLeast(0))
+                    wm.updateViewLayout(strip, it)
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (kotlin.math.abs(e.rawX - downX) < 12 && kotlin.math.abs(e.rawY - downY) < 12) {
-                        TranslationControlState.paused = !TranslationControlState.paused
-                        if (TranslationControlState.paused) translationEngine.hardPause()
-                        view.invalidate()
-                    }
-                    scheduleHide()
-                    true
-                }
-                else -> true
+                MotionEvent.ACTION_UP -> drag.performClick()
             }
+            true
         }
-        val params = WindowManager.LayoutParams(
-            size,
-            size,
-            overlayWindowType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
+        val params = WindowManager.LayoutParams(-2, -2, overlayWindowType(), WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply {
             gravity = android.view.Gravity.TOP or android.view.Gravity.START
-            x = 24
-            y = 180
+            x = (12 * density).toInt()
+            y = (120 * density).toInt()
         }
-        runCatching {
-            wm.addView(view, params)
-            controlBall = view
+        try {
+            wm.addView(strip, params)
+            controlBall = strip
             controlParams = params
+            updateControls()
+        } catch (_: Exception) {
+            Toast.makeText(this, i18n.get("selection_failed"), Toast.LENGTH_LONG).show()
         }
-        scheduleHide()
     }
+
     private fun removeControlBall() {
-        controlHideHandler.removeCallbacksAndMessages(null)
-        controlBall?.animate()?.cancel()
-        controlBall?.let { runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(it) } }
+        controlBall?.let { runCatching { (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeViewImmediate(it) } }
         controlBall = null
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        const val ACTION_MODE_CHANGED = "com.rocat.translator.MODE_CHANGED"
+        const val ACTION_SELECT_REGION = "com.rocat.translator.SELECT_REGION"
+        private const val ACTION_PAUSE = "com.rocat.translator.PAUSE"
         const val ACTION_CLEAR_PROCESSES = "com.rocat.translator.CLEAR_PROCESSES"
     }
 }

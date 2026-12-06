@@ -20,6 +20,7 @@ class InactivityAccessibilityService : AccessibilityService() {
     private var serviceReady = false
 
     private val triggerTranslationRunnable = Runnable {
+        if (!shouldCaptureAutomatically(config?.captureMode ?: CaptureMode.AUTOMATIC, TranslationControlState.paused, TranslationControlState.selecting)) return@Runnable
         try {
             // Explicit broadcast with package name so it reaches RECEIVER_NOT_EXPORTED
             val intent = Intent("com.rocat.translator.TRIGGER_CAPTURE")
@@ -55,6 +56,7 @@ class InactivityAccessibilityService : AccessibilityService() {
             event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) {
+            if (TranslationControlState.selecting && event.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START) return
             // Clear current overlays immediately upon movement or app switch
             val clearIntent = Intent("com.rocat.translator.CLEAR_OVERLAY")
             clearIntent.setPackage("com.rocat.translator")
@@ -66,6 +68,7 @@ class InactivityAccessibilityService : AccessibilityService() {
 
     private fun resetTimer() {
         handler.removeCallbacks(triggerTranslationRunnable)
+        if (!shouldCaptureAutomatically(config?.captureMode ?: CaptureMode.AUTOMATIC, TranslationControlState.paused, TranslationControlState.selecting)) return
         val delay = config?.inactivityDelayMs ?: 3000L
         handler.postDelayed(triggerTranslationRunnable, delay)
     }

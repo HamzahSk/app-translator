@@ -66,3 +66,33 @@ Sembilan test baru mencakup penggabungan baris tengah, dialog berdampingan, gap/
 Laporan unit test tersedia di `app/build/reports/tests/testDebugUnitTest/`, lint di `app/build/reports/lint-results-release.html`, dan APK debug di `app/build/outputs/apk/debug/`.
 
 `adb devices` tidak menampilkan perangkat/emulator. Visual aktual Light/Dark, frame shimmer, performa OCR/model nyata, scroll/pause/resume, izin, dan rendering API 24/25 serta Android 14 belum diverifikasi di perangkat. Script audit browser dari skill UI/motion tidak berlaku pada Android Canvas native. Tidak ada screenshot atau penilaian visual independen yang diklaim, dan tidak ada request provider berbayar/berkredensial yang dijalankan. Native Task ML Kit yang hang tidak dapat dihentikan oleh coroutine; slot dan resource-nya tetap ditahan sampai completion untuk menghindari use-after-recycle, sementara pipeline pemanggil berhenti pada timeout.
+
+## UI terstruktur, pengaturan kondisional, dan seleksi Manual — 6 Desember 2026
+
+### Struktur dan interaksi
+
+- Halaman utama memisahkan bahasa sumber/tujuan, pemicu Otomatis/Manual, mesin Offline/Online, tampilan, paket bahasa, dan izin. Kartu mengikuti Matcha/Midnight Blue yang sudah ada, margin antarkartu 12dp dan padding isi 16dp; padding bawah konten tetap 128dp. Tombol kustomisasi overlay membuka Settings yang sama dengan toolbar.
+- Settings mengelompokkan pemicu, tampilan overlay, perataan teks, grouping dialog, kontrol overlay/mengambang, dan preferensi aplikasi. Nilai tersembunyi tetap tersimpan. Perubahan visibilitas memakai transition native Fade/ChangeBounds 160ms yang dapat diinterupsi; skala animator sistem nol melewati animasi.
+- Online menampilkan provider; provider Default menyembunyikan key, base URL, model, format API, endpoint dan parameter API. Instruction custom hanya muncul pada style Custom. Endpoint dan temperature berada di bagian Advanced yang dapat dibuka/ditutup. Semua konfigurasi online berada di bawah grup Online sehingga tersembunyi pada Offline.
+- Delay inactivity hanya terlihat pada Otomatis; petunjuk/aksi pilih area hanya pada Manual. Warna teks manual tersembunyi ketika deteksi warna aktif; ukuran teks manual tersembunyi ketika Auto Text Fit aktif. Transparent menampilkan outline dan Smart Eraser, serta menyembunyikan opacity/radius/border latar yang tidak dipakai renderer. Menampilkan field kembali tidak mereset nilainya.
+- Ikon vector 24dp mengganti ikon framework pada toolbar, mulai/hentikan layanan, status izin, dialog Settings, dan diagnostik. Ikon tambahan meliputi mode Otomatis, pilih area, jeda/lanjutkan, ulang, drag, paket, download, dan hapus. Toolbar memakai tint tema eksplisit; kontrol overlay memakai accent Matcha/Midnight Blue, state disabled redup, dan content description terlokalisasi. Kontrol mengambang kini berupa strip draggable dengan aksi mode, pilih area (Manual), pause/resume, stop dan pegangan drag. Target sentuh minimal 48dp, selektor 56dp; ukuran kontrol dibatasi agar strip muat pada layar telepon biasa.
+
+### Alur Manual dan lifecycle
+
+1. Pilih Manual di halaman utama atau kontrol mengambang; preferensi pemicu terpisah dari preferensi Offline/Online. Pemicu accessibility yang masih mengantre memeriksa mode/pause/seleksi lagi sebelum mengirim capture; service memeriksa ulang sebelum menerima pemicu otomatis.
+2. Ketuk Pilih area. Selektor sementara menerima drag di layar, mengizinkan drag ulang atau reset, dan menyediakan konfirmasi/batal serta tombol Back. Seleksi minimal 24dp mencegah tap atau kotak terlalu kecil; arah drag dinormalisasi, koordinat nonfinite ditolak, dan batas piksel dijepit ke frame.
+3. Konfirmasi melepas window selektor dan menyembunyikan kontrol sebelum mengambil frame baru. Frame sebelumnya dibuang; capture menunggu 160ms dan mencoba frame baru hingga sepuluh kali dengan interval 40ms. Bitmap dipotong di dispatcher IO tanpa padding row-stride; hanya crop masuk OCR/terjemahan. Offset crop dan inset status bar dibawa ke loading/hasil agar kotak tetap pada area asal. Tidak ada file capture yang disimpan.
+4. Batal, perubahan mode, pause, stop, penghentian MediaProjection, perubahan layar accessibility, atau rotasi membatalkan pekerjaan dan melepas selektor. Capture/pipeline memakai pembatalan yang sudah ada; kontrol dipulihkan sesudah capture dengan pemeriksaan generasi agar cleanup lama tidak mengganggu seleksi baru. Bitmap/Image mengikuti kepemilikan pipeline/native Task yang sudah ada. Ketika frame tidak tersedia, pengguna mendapat pesan untuk mengulang.
+5. Rotasi ke orientasi berbeda menjeda layanan dan meminta stop/start dengan persetujuan rekaman baru; sesi MediaProjection lama tidak dipakai ulang dengan dimensi/koordinat baru. Pemeriksaan orientasi juga dilakukan sebelum membuka selektor dan sebelum handoff bitmap.
+
+### Verifikasi dan batas
+
+JDK 17, Gradle Wrapper dan SDK 34 digunakan. minSdk 24, targetSdk 34, JVM 17, versi, signing, endpoint provider, serta workflow rilis tetap.
+
+- `bash ./gradlew spotlessApply spotlessCheck --no-daemon`: lulus setelah membagi deklarasi settings pipeline yang melewati batas 200 karakter. Format file Kotlin yang tidak terkait tidak diubah.
+- `bash ./gradlew testDebugUnitTest assembleDebug --no-daemon`: lulus; 30 test, 0 gagal/error, APK debug universal dan per ABI tersedia.
+- `bash ./gradlew lintRelease --no-daemon`: lulus; 0 error, 70 warning. Warning tersisa mencakup API lama, dependensi, fallback string XML, renderer dan aksesibilitas; alokasi RectF baru di selektor telah dihapus. Tidak ada baseline atau suppression baru.
+- Katalog Inggris/Indonesia memiliki 151 key, tanpa duplikasi, placeholder sesuai, dan aset sama persis dengan sumber setelah `copyI18nAssets`. XML dan whitespace patch diperiksa.
+- Test tambahan meliputi default/round trip/persistensi mode, isolasi terhadap mesin online dan preferensi tersembunyi, seluruh kombinasi guard pemicu otomatis, conditional settings, drag terbalik, clamp batas frame, kotak kecil/kosong, dimensi invalid, NaN/infinity, serta offset crop ke overlay dan inset status bar.
+
+`adb devices` kosong. Tidak ada klaim pengujian visual Light/Dark, seleksi sentuh, permission, OCR/provider nyata, pause/resume/scroll, capture Android 14, atau rendering API 24/25 di perangkat. Screenshot, review visual independen, dan UX walkthrough perangkat belum tersedia; audit browser Oil UI/Oil Motion tidak berlaku pada Android Views/Canvas. Pengujian otomatis helper tidak membuktikan integrasi MediaProjection pada perangkat. Seluruh persetujuan overlay, accessibility dan screen recording tetap melalui sistem Android.

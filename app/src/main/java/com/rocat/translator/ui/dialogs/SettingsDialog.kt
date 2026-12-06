@@ -6,7 +6,6 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
-import android.transition.TransitionManager
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.View
@@ -27,6 +26,9 @@ import com.rocat.translator.ConfigManager
 import com.rocat.translator.I18nManager
 import com.rocat.translator.LanguageChoiceAdapter
 import com.rocat.translator.R
+import com.rocat.translator.SettingsVisibility
+import com.rocat.translator.animateSettingsChange
+import com.rocat.translator.showSetting
 
 /**
  * Modal editor for overlay appearance and OCR grouping preferences.
@@ -46,7 +48,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             contentDescription = i18n.get("close")
             setOnClickListener { dismiss() }
         }
-        findViewById<TextView>(R.id.tvSettingsTitle).text = i18n.get("overlay_customization")
+        findViewById<TextView>(R.id.tvSettingsTitle).text = i18n.get("settings_title")
         window?.setLayout((context.resources.displayMetrics.widthPixels * 0.94).toInt(), (context.resources.displayMetrics.heightPixels * 0.9).toInt())
         val delay = findViewById<Slider>(R.id.sliderSettingsDelay)
         val delayLabel = findViewById<TextView>(R.id.tvSettingsDelay)
@@ -72,24 +74,22 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             config.bubbleCornerRadius.toFloat(),
             i18n.get("corner_radius"),
         ) { config.bubbleCornerRadius = it.toInt() }
-        val textSizeSlider = findViewById<Slider>(R.id.sliderSettingsTextSize)
         bindSlider(
             R.id.sliderSettingsTextSize,
             R.id.tvSettingsTextSize,
             config.overlayTextSize.toFloat(),
             i18n.get("text_size"),
         ) { config.overlayTextSize = it.toInt() }
-        textSizeSlider.isEnabled = !config.autoTextFitEnabled
         findViewById<MaterialSwitch>(R.id.settingsAutoTextFit).apply {
             text = i18n.get("auto_text_fit")
             isChecked = config.autoTextFitEnabled
             setOnCheckedChangeListener { _, value ->
                 config.autoTextFitEnabled = value
-                textSizeSlider.isEnabled = !value
+                updateVisibility(animate = true)
             }
         }
         val textColorLayout = findViewById<TextInputLayout>(R.id.layoutSettingsTextColor)
-        val textColorInput = findViewById<TextInputEditText>(R.id.inputSettingsTextColor).apply {
+        findViewById<TextInputEditText>(R.id.inputSettingsTextColor).apply {
             setText(config.bubbleTextColor)
             doAfterTextChanged { value ->
                 val color = value?.toString().orEmpty()
@@ -99,11 +99,10 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         findViewById<MaterialSwitch>(R.id.settingsAutoTextColor).apply {
             text = i18n.get("auto_detect_text_color")
             isChecked = config.autoDetectTextColor
-            textColorLayout.isEnabled = !isChecked
+            textColorLayout.showSetting(!isChecked)
             setOnCheckedChangeListener { _, value ->
                 config.autoDetectTextColor = value
-                textColorLayout.isEnabled = !value
-                textColorInput.isEnabled = !value
+                updateVisibility(animate = true)
             }
         }
         findViewById<MaterialSwitch>(R.id.settingsAutoRotate).apply {
@@ -118,8 +117,7 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
             isChecked = config.isTransparentModeEnabled
             setOnCheckedChangeListener { _, value ->
                 config.isTransparentModeEnabled = value
-                TransitionManager.beginDelayedTransition(this@SettingsDialog.findViewById(R.id.settingsDialogRoot))
-                outlineConfig.visibility = if (value) View.VISIBLE else View.GONE
+                updateVisibility(animate = true)
             }
         }
         bindSlider(
@@ -195,6 +193,19 @@ class SettingsDialog(context: Context, private val config: ConfigManager) : Dial
         border.text = i18n.get("show_bubble_border")
         border.isChecked = config.bubbleBorderEnabled
         border.setOnCheckedChangeListener { _, v -> config.bubbleBorderEnabled = v }
+        updateVisibility()
+    }
+
+    private fun updateVisibility(animate: Boolean = false) {
+        if (animate) animateSettingsChange(findViewById(R.id.settingsDialogRoot))
+        val policy = SettingsVisibility(config.captureMode, autoColor = config.autoDetectTextColor, autoFit = config.autoTextFitEnabled, transparent = config.isTransparentModeEnabled)
+        findViewById<View>(R.id.layoutAutomaticSettings).showSetting(policy.automatic)
+        findViewById<View>(R.id.layoutManualSettings).showSetting(policy.manual)
+        findViewById<View>(R.id.layoutManualTextSize).showSetting(policy.textSize)
+        findViewById<View>(R.id.layoutSettingsTextColor).showSetting(policy.textColor)
+        findViewById<View>(R.id.layoutOutlineConfig).showSetting(policy.outline)
+        findViewById<View>(R.id.settingsEraserMode).showSetting(policy.outline)
+        findViewById<View>(R.id.layoutBackgroundConfig).showSetting(policy.background)
     }
 
     private fun localizeViews(view: View) {

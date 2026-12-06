@@ -31,6 +31,19 @@ class ConfigManagerTest {
         return ConfigManager(context)
     }
 
+    @Test fun `capture workflow persists independently of translation engine and hidden settings`() {
+        val values = mutableMapOf("translationMode" to "online", "bubbleTextColor" to "#123456", "customInstruction" to "Keep honorifics")
+        val settings = config(values)
+        assertEquals(CaptureMode.AUTOMATIC, settings.captureMode)
+        settings.captureMode = CaptureMode.MANUAL
+        assertEquals(CaptureMode.MANUAL, config(values).captureMode)
+        assertEquals("online", settings.translationMode)
+        assertEquals("#123456", settings.bubbleTextColor)
+        assertEquals("Keep honorifics", settings.customInstruction)
+        settings.captureMode = CaptureMode.AUTOMATIC
+        assertEquals(CaptureMode.AUTOMATIC, config(values).captureMode)
+    }
+
     @Test fun `fresh preferences select auto detect and retain an explicit choice`() {
         assertEquals("auto", config().sourceLanguage)
         assertEquals("ja", config(mutableMapOf("sourceLanguage" to "ja")).sourceLanguage)

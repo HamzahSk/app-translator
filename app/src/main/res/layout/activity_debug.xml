@@ -12,7 +12,8 @@
             android:id="@+id/debugToolbar"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            app:navigationIcon="@android:drawable/ic_menu_revert"
+            app:navigationIcon="@drawable/ic_back"
+            app:navigationIconTint="?attr/colorOnSurface"
             app:title="@string/debug_title" />
     </com.google.android.material.appbar.AppBarLayout>
 
@@ -39,7 +40,7 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="@string/debug_clear_processes"
-                    app:icon="@android:drawable/ic_menu_close_clear_cancel" />
+                    app:icon="@drawable/ic_stop" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnClearCache"
@@ -49,7 +50,7 @@
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:text="@string/debug_clear_cache"
-                    app:icon="@android:drawable/ic_menu_delete" />
+                    app:icon="@drawable/ic_delete" />
             </LinearLayout>
 
             <TextView

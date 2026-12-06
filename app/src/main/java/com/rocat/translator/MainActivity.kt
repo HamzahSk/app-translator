@@ -138,6 +138,7 @@ class MainActivity : AppCompatActivity() {
         setupThemeToggle()
         setupSourceLanguageSpinner()
         setupTargetLanguageSpinner()
+        setupCaptureMode()
         setupOnlineMode()
         setupSettingsButton()
         setupAIModelsManager()
@@ -146,7 +147,9 @@ class MainActivity : AppCompatActivity() {
 
     private val serviceStopReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == "com.rocat.translator.SERVICE_STOPPED") {
+            if (intent?.action == ScreenCaptureService.ACTION_MODE_CHANGED) {
+                renderCaptureMode()
+            } else if (intent?.action == "com.rocat.translator.SERVICE_STOPPED") {
                 refreshPermissionStatuses()
                 syncServiceState()
             }
@@ -159,7 +162,8 @@ class MainActivity : AppCompatActivity() {
         syncServiceState()
         if (statusViews.isNotEmpty()) checkModelStatuses()
 
-        val filter = android.content.IntentFilter("com.rocat.translator.SERVICE_STOPPED")
+        renderCaptureMode()
+        val filter = android.content.IntentFilter("com.rocat.translator.SERVICE_STOPPED").apply { addAction(ScreenCaptureService.ACTION_MODE_CHANGED) }
         ContextCompat.registerReceiver(
             this,
             serviceStopReceiver,
@@ -238,6 +242,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupCaptureMode() {
+        val group = findViewById<MaterialButtonToggleGroup>(R.id.captureModeGroup)
+        renderCaptureMode()
+        group.addOnButtonCheckedListener { _, id, checked ->
+            if (checked) {
+                val mode = if (id == R.id.btnManual) CaptureMode.MANUAL else CaptureMode.AUTOMATIC
+                if (config.captureMode != mode) {
+                    animateSettingsChange(findViewById(R.id.mainRoot))
+                    config.captureMode = mode
+                    sendBroadcast(Intent(ScreenCaptureService.ACTION_MODE_CHANGED).setPackage(packageName))
+                    renderCaptureMode()
+                }
+            }
+        }
+        findViewById<MaterialButton>(R.id.btnSelectRegion).setOnClickListener {
+            moveTaskToBack(true)
+            lifecycleScope.launch {
+                kotlinx.coroutines.delay(300)
+                sendBroadcast(Intent(ScreenCaptureService.ACTION_SELECT_REGION).setPackage(packageName))
+            }
+        }
+    }
+
+    private fun renderCaptureMode() {
+        val manual = config.captureMode == CaptureMode.MANUAL
+        findViewById<MaterialButtonToggleGroup>(R.id.captureModeGroup).check(if (manual) R.id.btnManual else R.id.btnAutomatic)
+        findViewById<TextView>(R.id.tvCaptureModeHint).text = i18n.get(if (manual) "manual_hint" else "automatic_hint")
+        findViewById<MaterialButton>(R.id.btnSelectRegion).apply {
+            showSetting(manual)
+            isEnabled = startState == StartState.RUNNING && !TranslationControlState.paused
+        }
+    }
+
     // ==================== ONLINE MODE ====================
     private fun setupOnlineMode() {
         val modeGroup = findViewById<MaterialButtonToggleGroup>(R.id.modeToggleGroup)
@@ -260,8 +297,10 @@ class MainActivity : AppCompatActivity() {
         applyMode(config.translationMode)
         modeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (isChecked) {
+                animateSettingsChange(findViewById(R.id.mainRoot))
                 config.translationMode = if (checkedId == R.id.btnModeOnline) "online" else "offline"
                 applyMode(config.translationMode)
+                updateOnlineHint()
             }
         }
 
@@ -269,16 +308,18 @@ class MainActivity : AppCompatActivity() {
         val apiKeyLayout = findViewById<View>(R.id.layoutApiKey)
         val baseUrlLayout = findViewById<View>(R.id.layoutApiBaseUrl)
         fun applyProviderVisibility() {
-            val visible = config.apiProvider != "default"
-            apiKeyLayout.visibility = if (visible) View.VISIBLE else View.GONE
-            baseUrlLayout.visibility = if (visible) View.VISIBLE else View.GONE
+            val visible = SettingsVisibility(config.captureMode, online = true, provider = config.apiProvider).api
+            apiKeyLayout.showSetting(visible)
+            baseUrlLayout.showSetting(visible)
+            findViewById<View>(R.id.layoutApiModel).showSetting(visible)
+            apiOnlySettings?.showSetting(visible)
         }
         val providers = listOf(
             i18n.get("provider_openai"),
             i18n.get("provider_gemini"),
             i18n.get("provider_default"),
         )
-        val adapter = ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, providers)
+        val adapter = LanguageChoiceAdapter(this, providers)
         providerSpinner.setAdapter(adapter)
         val providerIdx = when (config.apiProvider) {
             "gemini" -> 1
@@ -287,6 +328,7 @@ class MainActivity : AppCompatActivity() {
         }
         providerSpinner.setText(providers[providerIdx], false)
         providerSpinner.setOnItemClickListener { _, _, position, _ ->
+            animateSettingsChange(findViewById(R.id.mainRoot))
             config.apiProvider = when (position) {
                 1 -> "gemini"
                 2 -> "default"
@@ -308,70 +350,84 @@ class MainActivity : AppCompatActivity() {
         applyProviderVisibility()
     }
 
+    private var apiOnlySettings: LinearLayout? = null
+
     private fun setupAdvancedOnline() {
         val container = findViewById<LinearLayout>(R.id.layoutOnlineConfig)
-        fun dropdown(key: String, keys: List<String>, values: List<String>, initial: String, save: (String) -> Unit) {
+        fun dropdown(parent: LinearLayout, key: String, keys: List<String>, values: List<String>, initial: String, save: (String) -> Unit) {
             val layout = com.google.android.material.textfield.TextInputLayout(this, null, com.google.android.material.R.attr.textInputOutlinedExposedDropdownMenuStyle)
             layout.hint = i18n.get(key)
+            layout.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = (12 * resources.displayMetrics.density).toInt() }
             val input = com.google.android.material.textfield.MaterialAutoCompleteTextView(layout.context)
             input.inputType = android.text.InputType.TYPE_NULL
             val labels = keys.map { i18n.get(it) }
-            input.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, labels))
+            input.setAdapter(LanguageChoiceAdapter(this, labels))
             input.setText(labels[values.indexOf(initial).coerceAtLeast(0)], false)
             input.setOnItemClickListener { _, _, index, _ -> save(values[index]) }
             layout.addView(input)
-            container.addView(layout)
+            parent.addView(layout)
         }
-        dropdown(
-            "translation_style",
-            listOf("style_natural", "style_comic", "style_literal", "style_custom"),
-            listOf("natural", "comic", "literal", "custom"),
-            config.translationStyle,
-        ) { config.translationStyle = it }
-        fun input(key: String, initial: String, multiline: Boolean = false, save: (String) -> Unit) {
-            val layout = com.google.android.material.textfield.TextInputLayout(this)
-            layout.hint = i18n.get(key)
-            val edit = TextInputEditText(layout.context)
-            edit.setText(initial)
-            edit.isSingleLine = !multiline
-            edit.doAfterTextChanged { save(it.toString()) }
-            layout.addView(edit)
-            container.addView(layout)
+        val instruction = com.google.android.material.textfield.TextInputLayout(this).apply {
+            hint = i18n.get("custom_instruction")
+            showSetting(SettingsVisibility(config.captureMode, online = true, customStyle = config.translationStyle == "custom").prompt)
         }
-        input("custom_instruction", config.customInstruction, true) { config.customInstruction = it }
-        dropdown(
-            "completion_format",
-            listOf("format_auto", "format_chat", "format_gemini"),
-            listOf("auto", "chat", "gemini"),
-            config.completionFormat,
-        ) { config.completionFormat = it }
-        input("custom_endpoint", config.apiEndpoint) { config.apiEndpoint = it.trim() }
+        dropdown(container, "translation_style", listOf("style_natural", "style_comic", "style_literal", "style_custom"), listOf("natural", "comic", "literal", "custom"), config.translationStyle) {
+            animateSettingsChange(findViewById(R.id.mainRoot))
+            config.translationStyle = it
+            instruction.showSetting(it == "custom")
+        }
+        instruction.addView(
+            TextInputEditText(instruction.context).apply {
+                setText(config.customInstruction)
+                doAfterTextChanged { config.customInstruction = it.toString() }
+            },
+        )
+        container.addView(instruction)
+        val api = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        apiOnlySettings = api
+        container.addView(api)
+        dropdown(api, "completion_format", listOf("format_auto", "format_chat", "format_gemini"), listOf("auto", "chat", "gemini"), config.completionFormat) { config.completionFormat = it }
         val advanced = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        container.addView(
-            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = i18n.get("advanced_settings")
-                setOnClickListener { advanced.visibility = if (advanced.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        val advancedToggle = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = i18n.get("advanced_settings")
+            setIconResource(R.drawable.ic_settings)
+            setOnClickListener {
+                animateSettingsChange(findViewById(R.id.mainRoot))
+                advanced.showSetting(advanced.visibility != View.VISIBLE)
+            }
+        }
+        api.addView(advancedToggle)
+        advanced.addView(
+            com.google.android.material.textfield.TextInputLayout(this).apply {
+                hint = i18n.get("custom_endpoint")
+                addView(
+                    TextInputEditText(context).apply {
+                        setText(config.apiEndpoint)
+                        isSingleLine = true
+                        doAfterTextChanged { config.apiEndpoint = it.toString().trim() }
+                    },
+                )
             },
         )
-        val temperatureLabel = TextView(this)
-        temperatureLabel.text = String.format(i18n.get("temperature"), config.temperature)
+        val temperatureLabel = TextView(this).apply { text = String.format(i18n.get("temperature"), config.temperature) }
         advanced.addView(temperatureLabel)
         advanced.addView(
             com.google.android.material.slider.Slider(this).apply {
                 valueFrom = 0f
                 valueTo = 2f
                 value = config.temperature
-                addOnChangeListener { _, value, _ ->
-                    config.temperature = value
+                layoutParams = LinearLayout.LayoutParams(-1, (48 * resources.displayMetrics.density).toInt())
+                addOnChangeListener { _, value, fromUser ->
+                    if (fromUser) config.temperature = value
                     temperatureLabel.text = String.format(i18n.get("temperature"), value)
                 }
             },
         )
         advanced.addView(TextView(this).apply { text = i18n.get("batch_hint") })
-        container.addView(advanced)
+        api.addView(advanced)
     }
 
     private fun bindOnlineTextField(viewId: Int, save: (String) -> Unit) {
@@ -393,14 +449,18 @@ class MainActivity : AppCompatActivity() {
     private fun updateModelSuggestions() {
         val models = if (config.apiProvider == "gemini") listOf("gemini-2.5-flash", "gemini-2.5-pro") else listOf("gpt-4o-mini", "gpt-4o")
         findViewById<AutoCompleteTextView>(R.id.editApiModel).apply {
-            setAdapter(ArrayAdapter(this@MainActivity, android.R.layout.simple_dropdown_item_1line, models))
+            setAdapter(ArrayAdapter(this@MainActivity, R.layout.item_language, models))
             threshold = 0
         }
     }
 
     private fun updateOnlineHint() {
         val hint = findViewById<TextView>(R.id.tvOnlineHint)
-        hint.text = if (config.apiProvider == "gemini") {
+        hint.text = if (config.translationMode == "offline") {
+            i18n.get("offline_uses")
+        } else if (config.apiProvider == "default") {
+            i18n.get("online_uses")
+        } else if (config.apiProvider == "gemini") {
             i18n.get("gemini_hint")
         } else {
             i18n.get("openai_hint")
@@ -409,23 +469,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupSettingsButton() {
         val toolbar = findViewById<androidx.appcompat.widget.Toolbar>(R.id.toolbar)
-        val debugItem = toolbar.menu.add(getString(R.string.debug_title))
-        debugItem.setIcon(android.R.drawable.ic_menu_info_details)
+        val debugItem = toolbar.menu.add(i18n.get("debug_menu"))
+        debugItem.setIcon(R.drawable.ic_info)
+        debugItem.icon?.setTint(com.google.android.material.color.MaterialColors.getColor(toolbar, com.google.android.material.R.attr.colorOnSurface))
         debugItem.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
         debugItem.setOnMenuItemClickListener {
             startActivity(Intent(this, DebugActivity::class.java))
             true
         }
         val settingsItem = toolbar.menu.add(i18n.get("menu_settings"))
-        settingsItem.setIcon(android.R.drawable.ic_menu_preferences)
+        settingsItem.setIcon(R.drawable.ic_settings)
+        settingsItem.icon?.setTint(com.google.android.material.color.MaterialColors.getColor(toolbar, com.google.android.material.R.attr.colorOnSurface))
         settingsItem.setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
-        settingsItem.setOnMenuItemClickListener {
+        fun openSettings() {
             val previousLanguage = config.appLanguage
             SettingsDialog(this, config).apply {
                 setOnDismissListener { if (previousLanguage != config.appLanguage) recreate() }
             }.show()
+        }
+        settingsItem.setOnMenuItemClickListener {
+            openSettings()
             true
         }
+        findViewById<MaterialButton>(R.id.btnOverlaySettings).setOnClickListener { openSettings() }
     }
 
     // ==================== AI MODELS ====================
@@ -481,6 +547,7 @@ class MainActivity : AppCompatActivity() {
                     .areModulesAvailable(recognizer).addOnSuccessListener { result ->
                         if (isDestroyed) return@addOnSuccessListener
                         button.text = "${i18n.get("lang_$code", langNames[code]!!)} · ${i18n.get(if (result.areModulesAvailable()) "installed" else "download") }"
+                        button.setIconResource(if (result.areModulesAvailable()) R.drawable.ic_check else R.drawable.ic_download)
                         button.isEnabled = !result.areModulesAvailable()
                     }.addOnFailureListener {
                         if (isDestroyed) return@addOnFailureListener
@@ -618,6 +685,7 @@ class MainActivity : AppCompatActivity() {
         statusViews[code]?.text = i18n.get(if (code in installedModels) "installed" else "not_installed")
         modelActions[code]?.apply {
             text = i18n.get(if (code in installedModels) "delete" else "download")
+            setIconResource(if (code in installedModels) R.drawable.ic_delete else R.drawable.ic_download)
             isEnabled = code !in busyModels
         }
     }
@@ -680,20 +748,20 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPermissionStatuses() {
         val overlayOk = Settings.canDrawOverlays(this)
         btnOverlay.text = if (overlayOk) i18n.get("overlay_granted") else i18n.get("overlay_grant")
-        btnOverlay.setIconResource(if (overlayOk) android.R.drawable.checkbox_on_background else android.R.drawable.checkbox_off_background)
+        btnOverlay.setIconResource(if (overlayOk) R.drawable.ic_check else R.drawable.ic_shield)
         btnOverlay.isEnabled = !overlayOk
 
         val accessOk = isAccessibilityServiceEnabled()
         btnAccessibility.text = if (accessOk) i18n.get("accessibility_enabled") else i18n.get("accessibility_enable")
         btnAccessibility.setIconResource(
-            if (accessOk) android.R.drawable.checkbox_on_background else android.R.drawable.checkbox_off_background,
+            if (accessOk) R.drawable.ic_check else R.drawable.ic_shield,
         )
         btnAccessibility.isEnabled = !accessOk
 
         val notifOk = isNotificationPermissionGranted()
         btnNotification.text = if (notifOk) i18n.get("notification_granted") else i18n.get("notification_grant")
         btnNotification.setIconResource(
-            if (notifOk) android.R.drawable.checkbox_on_background else android.R.drawable.checkbox_off_background,
+            if (notifOk) R.drawable.ic_check else R.drawable.ic_shield,
         )
         btnNotification.isEnabled = !notifOk
 
@@ -706,26 +774,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderStartButton() {
+        renderCaptureMode()
         when (startState) {
             StartState.BLOCKED -> {
                 fabStart.isEnabled = false
                 fabStart.text = i18n.get("grant_permissions_first")
-                fabStart.setIconResource(android.R.drawable.ic_dialog_alert)
+                fabStart.setIconResource(R.drawable.ic_shield)
             }
             StartState.IDLE -> {
                 fabStart.isEnabled = true
                 fabStart.text = i18n.get("start_service")
-                fabStart.setIconResource(android.R.drawable.ic_media_play)
+                fabStart.setIconResource(R.drawable.ic_play)
             }
             StartState.PREPARING -> {
                 fabStart.isEnabled = false
                 fabStart.text = i18n.get("preparing")
-                fabStart.setIconResource(android.R.drawable.ic_media_play)
+                fabStart.setIconResource(R.drawable.ic_play)
             }
             StartState.RUNNING -> {
                 fabStart.isEnabled = true
                 fabStart.text = i18n.get("stop_service")
-                fabStart.setIconResource(android.R.drawable.ic_media_pause)
+                fabStart.setIconResource(R.drawable.ic_stop)
             }
         }
     }

@@ -99,17 +99,26 @@ class TranslationEngine(private val context: Context) {
     // Lazy: network client is only built when online mode is actually used.
     private val onlineTranslator by lazy { OnlineTranslator(context) }
 
-    private data class PipelineSettings(val sourceLanguage: String, val targetLanguage: String, val mode: String, val loadingPrefix: String) {
+    private data class PipelineSettings(
+        val sourceLanguage: String,
+        val targetLanguage: String,
+        val mode: String,
+        val loadingPrefix: String,
+        val originX: Int,
+        val originY: Int,
+        val captureWidth: Int,
+        val captureHeight: Int,
+    ) {
         fun loadingKey(suffix: String): String = "$loadingPrefix:$suffix"
     }
 
     private suspend fun showScanningIndicator(settings: PipelineSettings) {
         val metrics = context.resources.displayMetrics
-        val width = (metrics.widthPixels * 0.42f).toInt().coerceAtLeast(1)
-        val height = (48 * metrics.density).toInt()
-        val left = (metrics.widthPixels - width) / 2
-        val top = metrics.heightPixels / 3
-        drawLoading(Rect(left, top, left + width, top + height), settings.loadingKey("scan"))
+        val width = (metrics.widthPixels * 0.42f).toInt().coerceIn(1, settings.captureWidth)
+        val height = (48 * metrics.density).toInt().coerceIn(1, settings.captureHeight)
+        val left = (settings.captureWidth - width) / 2
+        val top = ((settings.captureHeight - height) / 3).coerceAtLeast(0)
+        adjustedBoundingBox(Rect(left, top, left + width, top + height), settings)?.let { drawLoading(it, settings.loadingKey("scan")) }
     }
 
     private suspend fun drawLoading(bounds: Rect, key: String) = withContext(Dispatchers.Main) {
@@ -202,12 +211,12 @@ class TranslationEngine(private val context: Context) {
 
     // ISSUE-011 FIX: Async pipeline. Bitmap conversion + OCR + translation all run
     // on Dispatchers.IO, so the main thread is never blocked.
-    fun processImage(bitmap: Bitmap) {
+    fun processImage(bitmap: Bitmap, originX: Int = 0, originY: Int = 0) {
         activeJob?.cancel()
         overlayManager.clearOverlays()
         activeProcessId?.let { ProcessMonitor.finish(it, "Superseded by a newer capture", "CANCELLED") }
         val processId = "translation-${System.nanoTime()}"
-        val settings = PipelineSettings(config.sourceLanguage, config.targetLanguage, config.translationMode, processId)
+        val settings = PipelineSettings(config.sourceLanguage, config.targetLanguage, config.translationMode, processId, originX, originY, bitmap.width, bitmap.height)
         activeProcessId = processId
         ProcessMonitor.start(processId, "Pipeline", "Queued for OCR")
         activeJob = scope.launch(Dispatchers.IO) {
@@ -332,7 +341,7 @@ class TranslationEngine(private val context: Context) {
         var releaseTranslator: (() -> Unit) = { translator.close() }
         try {
             mergedBlocks.forEachIndexed { index, block ->
-                adjustedBoundingBox(block.rect)?.let { drawLoading(it, settings.loadingKey("offline_$index")) }
+                adjustedBoundingBox(block.rect, settings)?.let { drawLoading(it, settings.loadingKey("offline_$index")) }
             }
             withTimeout(30_000L) {
                 translator.downloadModelIfNeeded().also { task ->
@@ -346,7 +355,7 @@ class TranslationEngine(private val context: Context) {
             val translatedBubbles = mutableListOf<OverlayManager.Bubble>()
             for ((index, block) in mergedBlocks.withIndex()) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                val rect = adjustedBoundingBox(block.rect) ?: continue
+                val rect = adjustedBoundingBox(block.rect, settings) ?: continue
                 try {
                     val translatedText =
                         mlKitCall("Translate") {
@@ -393,11 +402,11 @@ class TranslationEngine(private val context: Context) {
         // sending them to the API so we get one translated result per bubble
         // and one overlay per bubble instead of overlapping duplicates.
         val blocks = mergeBlocks(visionText.textBlocks, bitmap)
-            .filter { it.text.isNotBlank() && adjustedBoundingBox(it.rect) != null }
+            .filter { it.text.isNotBlank() && adjustedBoundingBox(it.rect, settings) != null }
         if (blocks.isEmpty()) return
         blocks.forEachIndexed { index, block ->
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
-            drawLoading(adjustedBoundingBox(block.rect)!!, settings.loadingKey(index.toString()))
+            drawLoading(adjustedBoundingBox(block.rect, settings)!!, settings.loadingKey(index.toString()))
         }
         try {
             val translated = onlineTranslator.translateBatch(blocks.map { it.text }, settings.targetLanguage)
@@ -409,7 +418,7 @@ class TranslationEngine(private val context: Context) {
             blocks.forEachIndexed { index, block ->
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 val text = translated.getOrNull(index) ?: return@forEachIndexed
-                adjustedBoundingBox(block.rect)?.let { box ->
+                adjustedBoundingBox(block.rect, settings)?.let { box ->
                     translatedBubbles += OverlayManager.Bubble(text, box, block.rotation, block.sampledColor, block.detectedTextColor)
                 }
             }
@@ -598,12 +607,11 @@ class TranslationEngine(private val context: Context) {
         return winner or 0xFF000000.toInt()
     }
 
-    private fun adjustedBoundingBox(original: Rect?): Rect? {
-        if (original == null || original.bottom <= statusBarHeight) return null
-        return Rect(original).apply {
-            top = (top - statusBarHeight).coerceAtLeast(0)
-            bottom = (bottom - statusBarHeight).coerceAtLeast(top)
-        }.takeUnless { it.isEmpty }
+    private fun adjustedBoundingBox(original: Rect?, settings: PipelineSettings): Rect? {
+        if (original == null) return null
+        return CaptureRegion(original.left, original.top, original.right, original.bottom)
+            .inOverlay(settings.originX, settings.originY, statusBarHeight)
+            ?.let { Rect(it.left, it.top, it.right, it.bottom) }
     }
 
     private companion object {

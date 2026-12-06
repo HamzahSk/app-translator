@@ -1,25 +1,25 @@
 Codex recovery result: success
 Attempts used: 1/5
 Resume turns: 0
-Session ID: 01a248c4-20d6-7380-a3dc-1c4595938484
+Session ID: 01a24904-c77c-7a12-8447-569d98151f6f
 Last status: completed
 
 Final Codex response:
-Perbaikan sudah diterapkan:
+Implementasi selesai.
 
-- Auto-Detect memakai dropdown Material tanpa filter, warna mengikuti tema, dan pemetaan pilihan yang stabil. Penyebab visual khusus Light belum dapat dipastikan tanpa reproduksi perangkat.
-- Grouping membandingkan baris asli, alignment, ukuran, rotasi, dan indikasi separator panel. Overlay mempertahankan kotak OCR serta memperhitungkan padding sebelum fitting teks.
-- Loading memakai shimmer kiri ke kanan dengan warna Matcha/slate dan animator yang dibersihkan saat overlay dihentikan.
-- Delay dikurangi dengan maksimal dua OCR paralel, penghapusan jeda buatan, dan sampling warna terbatas. Pipeline memiliki timeout serta kepemilikan resource yang mengikuti completion Task.
-- Panel pengaturan dirapikan; kedua katalog bahasa dan asetnya tersinkron.
+- UI dipisahkan menjadi bahasa, pemicu Otomatis/Manual, mesin Offline/Online, tampilan, paket bahasa, dan izin.
+- Pengaturan turunan memakai `GONE` sesuai mode/toggle, dengan transisi ringan dan nilai tersimpan tetap terjaga.
+- Ikon diganti vector bertema; kontrol mengambang menyediakan mode, pilih area, pause/resume, stop, dan drag dengan target sentuh minimal 48dp.
+- Manual: pilih mode → ketuk **Pilih area** → gambar kotak → konfirmasi. Hanya bitmap area tersebut diproses; tersedia gambar ulang dan batal.
+- Katalog Inggris/Indonesia tersinkron: **151 key**. Kompatibilitas API 24/target 34/JVM 17 tetap.
 
-Hasil verifikasi:
+Verifikasi:
 
-- Spotless: **lulus**
-- Unit test dan build debug: **lulus, 21 test**
-- Lint release: **lulus, 0 error, 73 warning**
-- XML, katalog, dan whitespace patch: **lulus**
+- Spotless: **lulus**.
+- Unit test dan build debug: **lulus, 30 test**.
+- Lint release: **lulus, 0 error, 70 warning**.
+- XML, placeholder, sinkronisasi aset, dan whitespace: **lulus**.
 
-`minSdk 24`, `targetSdk 34`, dan JVM 17 tetap. Tidak ada perangkat/emulator terhubung, sehingga visual, performa OCR nyata, dan lifecycle MediaProjection belum diuji langsung.
+Tidak ada perangkat/emulator terhubung; visual Light/Dark, sentuhan seleksi, MediaProjection, dan lifecycle perangkat belum diverifikasi. Perubahan orientasi meminta stop/start layanan.
 
-Laporan lengkap: [PENYEMPURNAAN.md](/home/runner/work/app-translator/app-translator/PENYEMPURNAAN.md:40).
+Rincian tersedia di [PENYEMPURNAAN.md](/home/runner/work/app-translator/app-translator/PENYEMPURNAAN.md).

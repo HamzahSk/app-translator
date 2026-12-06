@@ -1,53 +1,41 @@
-# Penataan UI Terstruktur, Pengaturan Kondisional, Ikon Tombol & Mode Manual — Screen Translator (`com.rocat.translator`)
+# Perbaikan Auto-Hide Popup, Ikon Mode & Alur Sekali Pakai Manual — Screen Translator (`com.rocat.translator`)
 
-Baca dan patuhi seluruh aturan kerja di `AGENTS.md` serta rujuk `ANALISIS_PROYEK.md` dan `PENYEMPURNAAN.md` sebelum mengubah kode. Pertahankan `minSdk 24`, `targetSdk 34`, JVM target 17, serta sinkronisasi katalog bahasa `i18n/en/strings.xml` dan `i18n/in/strings.xml`.
-
----
-
-## 1. Struktur UI yang Lebih Terarah & Pengaturan Kondisional (Conditional Settings)
-
-- **Organisasi Halaman & Menu Berdasarkan Fitur:**
-  - Susun ulang struktur UI di halaman utama dan layar/dialog pengaturan agar pengelompokan fitur lebih jelas, terarah, dan tidak bercampur aduk antara konfigurasi bahasa, mode pemicu/terjemahan, tampilan/overlay, manajemen paket bahasa, dan status izin/layanan.
-  - Gunakan *section header* yang ringkas, kartu/grup yang rapi dengan jarak konsisten, serta alur navigasi yang mudah dipahami pengguna.
-  - Pastikan semua elemen tetap nyaman diakses di tema terang (Matcha/Green Tea) maupun tema gelap (Midnight Blue) dengan *padding* bawah yang aman agar tidak tertutup kontrol layanan.
-- **Pengaturan Kondisional (Hanya Muncul Saat Fitur Diaktifkan):**
-  - Audit seluruh pengaturan di aplikasi dan sembunyikan (`GONE`) opsi/field turunan apabila fitur induk atau toggle terkait sedang tidak aktif/tidak dipilih.
-  - Contoh yang wajib diperhatikan (dan terapkan pola serupa pada pengaturan lain yang bergantung pada mode/toggle):
-    - Pengaturan/opsi khusus **Mode Online** (provider, model/custom model, API key, endpoint, mode response/completions, prompt, parameter lanjutan) hanya tampil relevan ketika mode **Online** aktif.
-    - Pengaturan/opsi khusus **Mode Otomatis** (seperti jeda/delay *inactivity* atau pemicu otomatis) hanya tampil saat mode **Otomatis** aktif, sedangkan opsi khusus **Mode Manual** hanya tampil saat mode **Manual** aktif.
-    - Pada **Overlay Customization**, opsi turunan seperti *Text color (#RRGGBB)* hanya muncul saat *Auto-Detect Source Text Color* dimatikan (`OFF`), atau *Outline color* / pengaturan khusus *Transparent Mode* menyesuaikan status toggle terkaitnya (termasuk memastikan nilai default/tersimpan tetap konsisten saat disembunyikan atau ditampilkan kembali).
-  - Animasi/transisi visibilitas antar-section atau *field* kondisional dibuat halus namun tetap ringan dan tidak membuat *layout* melompat secara kasar.
+Baca dan patuhi seluruh aturan kerja di `AGENTS.md`[span_3](start_span)[span_3](end_span) serta rujuk `ANALISIS_PROYEK.md`[span_4](start_span)[span_4](end_span) dan `PENYEMPURNAAN_2.md`[span_5](start_span)[span_5](end_span) sebelum mengubah kode. Pertahankan `minSdk 24`, `targetSdk 34`, JVM target 17, serta sinkronisasi katalog bahasa `i18n/en/strings.xml` dan `i18n/in/strings.xml`[span_6](start_span)[span_6](end_span)[span_7](start_span)[span_7](end_span).
 
 ---
 
-## 2. Perbaikan & Penggantian Ikon Tombol (Modern, Jelas & Konsisten)
+## 1. Fitur Auto-Hide & Bentuk Popup Mengambang per Mode
 
-- **Perbarui Ikon Tombol & Kontrol:**
-  - Tinjau seluruh ikon pada tombol aksi utama, *toolbar*/header, *floating control*, tombol mode **Otomatis / Manual**, tombol *pause/resume/stop*, tombol tutup/aksi dialog, serta kontrol lainnya.
-  - Ganti ikon bawaan/generik yang kurang sesuai atau tampak kasar dengan *vector drawable* yang lebih bersih, modern, dan mudah dikenali maknanya.
-  - Pastikan ukuran ikon (*size*), *touch target* (minimal 48dp untuk tombol interaktif), *padding*, dan *tint* warna (`app:tint`) konsisten di tema **Light** maupun **Dark**.
+Pastikan perilaku *auto-hide* pada kontrol mengambang (*floating control*) tetap ada dan bekerja secara jelas sesuai mode yang aktif:
 
----
-
-## 3. Penambahan Mode Manual (Pilih Area Sendiri) & Mode Otomatis
-
-- **Dua Mode Alur Kerja (Otomatis & Manual):**
-  - Sediakan pilihan mode yang jelas antara **Otomatis** dan **Manual** (dapat diakses/diatur dari UI aplikasi dan/atau kontrol cepat layanan):
-    1. **Mode Otomatis:** Pertahankan alur yang sudah ada (deteksi/pemicu otomatis via *inactivity*/perubahan layar, OCR, *grouping* balon, dan *rendering overlay* otomatis).
-    2. **Mode Manual:** Memungkinkan pengguna **memilih/menggambar area (region/kotak seleksi) secara langsung di layar** yang ingin diterjemahkan saja, tanpa menerjemahkan seluruh layar secara otomatis.
-- **Alur Interaksi Mode Manual:**
-  - Saat mode Manual aktif dan dipicu (misalnya dari tombol/aksi *floating control* atau *trigger* manual), tampilkan *overlay* pemilih area di atas layar yang memungkinkan pengguna menyeret/menentukan *bounding box* area target (serta *adjust*/ulangi pilihan atau batalkan dengan mudah).
-  - Setelah area dipilih, ambil *frame* pada area tersebut (dengan memperhatikan batas/koordinat layar & *lifecycle* `MediaProjection`/bitmap secara aman), jalankan OCR + terjemahan khusus pada area terpilih, lalu tampilkan hasilnya pada *overlay*.
-  - Pastikan *touch event* pemilih area hanya aktif saat mode seleksi sedang dibuka dan dilepas/dibersihkan dengan rapi setelah selesai, dibatalkan, di-*pause*, atau layanan dihentikan.
+- **Mode Otomatis (Auto):**
+  - Saat tidak disentuh/digunakan (setelah *timeout* singkat/tidak aktif), kontrol mengambang melakukan *auto-hide* menempel/mengintip ke samping pinggir layar (kiri atau kanan sesuai sisi terakhirnya) agar tidak menghalangi layar.
+  - Gunakan ikon **play button** (segitiga *play* yang bersih dan jelas) sebagai penanda/tombol *collapsed* pada mode Otomatis.
+  - Ketika tombol *collapsed* ditekan/diklik, popup/fitur kontrol mode Otomatis muncul kembali sehingga pengguna bisa mengakses aksi-aksinya.
+- **Mode Manual:**
+  - Gunakan ikon **shape / kuas (brush/shape)** yang jelas sebagai penanda/tombol pada mode Manual.
+  - Perilaku *auto-hide* / *collapsed* pada mode Manual dibuat berbeda (misalnya menyatu/menepi sebagai *handle* ringkas dengan ikon *shape*/kuas yang tidak mengganggu area baca).
+  - Ketika ditekan/diklik, popup/fitur kontrol mode Manual tampil untuk memunculkan opsi/aksi mode Manual.
 
 ---
 
-## 4. Lokalisasi (`i18n`), Pengujian & Verifikasi
+## 2. Alur Interaksi Sekali Pakai (One-Shot) pada Mode Manual
 
-- Tambahkan seluruh *string* UI baru untuk struktur fitur, pengaturan kondisional, dan mode **Otomatis / Manual** ke `i18n/en/strings.xml` dan `i18n/in/strings.xml` (pastikan jumlah *key*, *placeholder*, dan sinkronisasi aset `copyI18nAssets` tetap sesuai).
-- Tambahkan *unit test* untuk logika pemilihan mode Otomatis/Manual, visibilitas pengaturan kondisional, validasi/normalisasi koordinat area seleksi, dan perilaku terkait.
-- Jalankan verifikasi sesuai `AGENTS.md`:
-  - `bash ./gradlew spotlessApply spotlessCheck --no-daemon`
-  - `bash ./gradlew testDebugUnitTest assembleDebug --no-daemon`
-  - `bash ./gradlew lintRelease --no-daemon`
-- Laporkan ringkasan struktur UI baru, daftar pengaturan kondisional, perubahan ikon tombol, cara kerja mode Manual, hasil pengujian, serta batasan jika pengujian dilakukan tanpa perangkat/emulator.
+- **Geser / Tarik ke Area Target & Sesuaikan Shape:**
+  - Saat pengguna ingin menerjemahkan di mode Manual, pengguna menggeser/menarik *cursor* / sentuhan ke area layar yang ingin diterjemahkan untuk membentuk *shape* / kotak area seleksi, lalu menyesuaikan ukurannya jika perlu.
+- **Bersifat Sekali Pakai (Auto-Dismiss Setelah Selesai):**
+  - Setelah proses seleksi dan terjemahan area tersebut dijalankan/selesai, *shape* seleksi maupun *state* aktifnya hilang/tertutup otomatis (sekali pakai).
+  - Jika pengguna ingin menerjemahkan area lain lagi, pengguna menggeser/memilih ulang dari awal lagi, bukan membiarkan *shape* seleksi lama terus menempel di layar.
+  - Pastikan pembersihan *view*, *touch listener*, *window*, dan *state* seleksi berjalan bersih saat selesai, dibatalkan, di-*pause*, atau layanan dihentikan.
+
+---
+
+## 3. Lokalisasi (`i18n`), Pengujian & Verifikasi
+
+- Tambahkan atau perbarui *string* UI dan *content description* yang relevan pada `i18n/en/strings.xml` dan `i18n/in/strings.xml` (pastikan jumlah *key*, *placeholder*, dan sinkronisasi aset `copyI18nAssets` tetap sesuai)[span_8](start_span)[span_8](end_span)[span_9](start_span)[span_9](end_span).
+- Tambahkan/perbarui *unit test* untuk *state* *auto-hide* per mode (Otomatis vs Manual), *state* seleksi sekali pakai (*one-shot*) pada mode Manual, dan pembersihan *state* terkait.
+- Jalankan verifikasi sesuai `AGENTS.md`[span_10](start_span)[span_10](end_span):
+  - `bash ./gradlew spotlessApply spotlessCheck --no-daemon`[span_11](start_span)[span_11](end_span)[span_12](start_span)[span_12](end_span)
+  - `bash ./gradlew testDebugUnitTest assembleDebug --no-daemon`[span_13](start_span)[span_13](end_span)[span_14](start_span)[span_14](end_span)
+  - `bash ./gradlew lintRelease --no-daemon`[span_15](start_span)[span_15](end_span)[span_16](start_span)[span_16](end_span)
+- Laporkan perubahan perilaku *auto-hide* tiap mode, ikon yang dipakai, alur seleksi *one-shot* mode Manual, hasil pengujian, serta batasan pengujian tanpa perangkat/emulator[span_17](start_span)[span_17](end_span).

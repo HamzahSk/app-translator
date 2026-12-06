@@ -17,8 +17,12 @@ class ConfigManager(private val context: Context) {
     }
 
     var floatingBallSizeDp: Int
-        get() = prefs.getInt("floatingBallSizeDp", 35)
-        set(value) = prefs.edit().putInt("floatingBallSizeDp", value.coerceIn(28, 72)).apply()
+        get() = prefs.getInt("floatingBallSizeDp", 48).coerceIn(48, 72)
+        set(value) = prefs.edit().putInt("floatingBallSizeDp", value.coerceIn(48, 72)).apply()
+
+    var captureMode: CaptureMode
+        get() = CaptureMode.fromId(prefs.getString("captureMode", null))
+        set(value) = prefs.edit().putString("captureMode", value.id).apply()
 
     // ---------- General ----------
     var inactivityDelayMs: Long
